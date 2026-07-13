@@ -5,6 +5,7 @@ import { CacheRepository } from "../repositories/cache.repository.js";
 import { UrlService } from "../services/url.service.js";
 import { InternalServerError } from "../utils/errors/app.error.js";
 import logger from "../config/logger.config.js";
+import { NextFunction, Request, Response } from "express";
 
 const urlService = new UrlService(new UrlRepository(), new CacheRepository());
 
@@ -32,4 +33,20 @@ export const urlController = {
         throw new InternalServerError("Failed to get original URL");
       }
     }),
+};
+
+export async function redirectUrl(
+  req: Request,
+  res: Response,
+  _next: NextFunction,
+) {
+  const { shortUrl } = req.params;
+  const url = await urlService.getOriginalUrl(shortUrl);
+
+  if (!url) {
+    res.status(404).json({ success: false, message: "URL not found" });
+  }
+
+  await urlService.incrementClicks(shortUrl);
+  res.redirect(url.originalUrl);
 }
