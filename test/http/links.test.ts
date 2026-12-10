@@ -34,6 +34,7 @@ describe("Link lifecycle over HTTP", () => {
     app = createApp({
       urlService: ctx.service,
       links: ctx.links,
+      accounts: ctx.accounts,
       moderation: ctx.moderation,
       adminToken: ADMIN_TOKEN,
       health: healthyDeps(),

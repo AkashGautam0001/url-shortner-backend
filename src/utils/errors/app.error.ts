@@ -123,3 +123,15 @@ export class LinkDisabledError extends AppError {
     super(message, 410, "LINK_DISABLED", "NOT_FOUND");
   }
 }
+
+/** A user's daily link quota is used up. */
+export class QuotaExceededError extends AppError {
+  constructor(public readonly limit: number) {
+    super(
+      `Daily link quota of ${limit} reached; it resets at 00:00 UTC`,
+      429,
+      "QUOTA_EXCEEDED",
+      "TOO_MANY_REQUESTS",
+    );
+  }
+}

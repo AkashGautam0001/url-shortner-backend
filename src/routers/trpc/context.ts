@@ -1,34 +1,23 @@
-import { createHash, timingSafeEqual } from "node:crypto";
 import { initTRPC, TRPCError } from "@trpc/server";
 import type { CreateExpressContextOptions } from "@trpc/server/adapters/express";
-import { AppError, UnauthorizedError } from "../../utils/errors/app.error.js";
+import { getAuth } from "../../middlewares/auth.middleware.js";
+import type { ApiKeyScope } from "../../models/account.model.js";
+import type { Auth } from "../../services/account.service.js";
+import type { Actor } from "../../services/link.service.js";
+import { AppError, ForbiddenError, UnauthorizedError } from "../../utils/errors/app.error.js";
 import logger from "../../config/logger.config.js";
 
 export interface TrpcContext {
   /** Client IP as resolved by Express (respects TRUST_PROXY). */
   clientIp: string;
-  isAdmin: boolean;
+  /** Resolved by the auth middleware before rate limiting. */
+  auth: Auth;
 }
 
-const sha256 = (value: string) => createHash("sha256").update(value).digest();
-
-/**
- * Constant-time comparison: a plain === returns faster the earlier the
- * strings differ, which leaks the token byte by byte to a patient attacker.
- * Hashing first makes both sides the same length.
- */
-function isValidAdminToken(header: string | undefined, adminToken: string | undefined): boolean {
-  if (!adminToken || !header?.startsWith("Bearer ")) return false;
-  return timingSafeEqual(sha256(header.slice("Bearer ".length)), sha256(adminToken));
-}
-
-/** Admin API is disabled entirely when no ADMIN_API_TOKEN is configured. */
-export const createContextFactory =
-  (adminToken: string | undefined) =>
-  ({ req }: CreateExpressContextOptions): TrpcContext => ({
-    clientIp: req.ip ?? "unknown",
-    isAdmin: isValidAdminToken(req.headers.authorization, adminToken),
-  });
+export const createContext = ({ req, res }: CreateExpressContextOptions): TrpcContext => ({
+  clientIp: req.ip ?? "unknown",
+  auth: getAuth(res),
+});
 
 const t = initTRPC.context<TrpcContext>().create();
 
@@ -65,10 +54,63 @@ const errorMapper = t.middleware(async ({ next, path }) => {
 
 export const router = t.router;
 
-export const publicProcedure = t.procedure.use(errorMapper);
+/** A credential that was sent but isn't valid is an error on every procedure. */
+const rejectInvalidCredentials = t.middleware(({ ctx, next }) => {
+  if (ctx.auth.kind === "invalid") {
+    if (ctx.auth.reason === "suspended") throw new ForbiddenError("This account is suspended");
+    throw new UnauthorizedError("Invalid, revoked or unrecognised credentials");
+  }
+  return next();
+});
 
-/** Interim admin guard (static bearer token) until real auth and roles land. */
-export const adminProcedure = publicProcedure.use(({ ctx, next }) => {
-  if (!ctx.isAdmin) throw new UnauthorizedError("Admin token required");
+/** Anyone; ctx.auth says who (anonymous, user, admin token). */
+export const publicProcedure = t.procedure.use(errorMapper).use(rejectInvalidCredentials);
+
+const ALL_SCOPES: readonly ApiKeyScope[] = ["links:read", "links:write", "keys:manage"];
+
+const isAdmin = (auth: Auth) =>
+  auth.kind === "admin-token" || (auth.kind === "user" && auth.user.role === "admin");
+
+/**
+ * Requires an API key (or the admin token) with the given scope. Adds
+ * ctx.actor: who the action is for, and whether they may see all links.
+ */
+export const authedProcedure = (scope: ApiKeyScope) =>
+  publicProcedure.use(({ ctx, next }) => {
+    const { auth } = ctx;
+    if (auth.kind !== "user" && auth.kind !== "admin-token") {
+      throw new UnauthorizedError("An API key is required");
+    }
+    const scopes = auth.kind === "user" ? auth.scopes : ALL_SCOPES;
+    if (!scopes.includes(scope)) throw new ForbiddenError(`This key lacks the ${scope} scope`);
+
+    const actor: Actor =
+      auth.kind === "user" ? { userId: auth.user.id, isAdmin: isAdmin(auth) } : { isAdmin: true };
+    return next({ ctx: { actor } });
+  });
+
+/** Requires a user's API key (not the admin token, which belongs to no user). */
+export const userProcedure = (scope: ApiKeyScope) =>
+  publicProcedure.use(({ ctx, next }) => {
+    const { auth } = ctx;
+    if (auth.kind !== "user") throw new UnauthorizedError("A user API key is required");
+    if (!auth.scopes.includes(scope)) throw new ForbiddenError(`This key lacks the ${scope} scope`);
+    return next({ ctx: { user: auth.user, keyId: auth.keyId, scopes: auth.scopes } });
+  });
+
+/**
+ * Moderation and account administration: the admin token, or a user with
+ * the admin role. Every call is logged with who made it (audit trail).
+ */
+export const adminProcedure = publicProcedure.use(({ ctx, path, type, next }) => {
+  if (!isAdmin(ctx.auth)) {
+    if (ctx.auth.kind === "user") throw new ForbiddenError("Admin role required");
+    throw new UnauthorizedError("Admin access required");
+  }
+  logger.info("Admin action", {
+    path,
+    type,
+    actor: ctx.auth.kind === "user" ? `user:${ctx.auth.user.id}` : "admin-token",
+  });
   return next();
 });

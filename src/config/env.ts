@@ -93,10 +93,24 @@ const envSchema = z.object({
   RATE_LIMIT_CREATE_PER_MINUTE: perMinute.default(10),
   RATE_LIMIT_API_PER_MINUTE: perMinute.default(120),
   RATE_LIMIT_REDIRECT_PER_MINUTE: perMinute.default(300),
+  /** Per user (requests with an API key), per minute, shared by all of a user's keys. */
+  RATE_LIMIT_USER_CREATE_PER_MINUTE: perMinute.default(60),
+  RATE_LIMIT_USER_API_PER_MINUTE: perMinute.default(600),
+
+  /** Links a user may create per UTC day, unless their account sets its own limit. */
+  DAILY_LINK_QUOTA: z.coerce.number().int().min(1).max(1_000_000).default(1000),
+  /** Allow url.create without an API key ("false" = keys required). */
+  ANONYMOUS_LINKS: z
+    .enum(["true", "false"])
+    .default("true")
+    .transform((value) => value === "true"),
 
   /** Google Safe Browsing API key. Unset = reputation checks and re-scans are skipped. */
   SAFE_BROWSING_API_KEY: z.string().min(10).optional(),
-  /** Bearer token for admin.* procedures. Unset = admin API disabled. */
+  /**
+   * Bootstrap bearer token for admin.* procedures (creating the first users).
+   * Unset = only users with the admin role can call admin.*.
+   */
   ADMIN_API_TOKEN: z.string().min(32, "Must be at least 32 characters").optional(),
   /** Key for hashing reporter IPs (HMAC), so abuse reports never store raw IPs. */
   IP_HASH_SECRET: z.string().min(16).default("development-only-ip-hash-secret"),

@@ -10,8 +10,19 @@ import { normalizeDomain } from "./moderation.service.js";
 import type { LinkStatus } from "./safety.service.js";
 import type { DestinationChecker, UrlCache, UrlRecord } from "./url.service.js";
 
+/** Who is managing links: a user sees only their own, an admin sees all. */
+export interface Actor {
+  userId?: string;
+  isAdmin: boolean;
+}
+
+/** Owner filter for store queries: undefined = any owner (admins). */
+const ownerFilter = (actor: Actor) => (actor.isAdmin ? undefined : (actor.userId ?? "none"));
+
 export interface LinkListQuery {
   limit: number;
+  /** Only links owned by this user; undefined = all. */
+  ownerId?: string;
   /** Opaque cursor from the previous page's nextCursor. */
   cursor?: string;
   status?: LinkStatus;
@@ -38,8 +49,8 @@ export interface LinkChanges {
 
 /** Link management persistence (the urls collection in production). */
 export interface LinkStore {
-  /** Null for unknown and deleted links. */
-  findDetails(shortUrl: string): Promise<UrlRecord | null>;
+  /** Null for unknown and deleted links, and for links of another owner when ownerId is given. */
+  findDetails(shortUrl: string, ownerId?: string): Promise<UrlRecord | null>;
   /** Newest first. @throws BadRequestError for a malformed cursor. */
   list(query: LinkListQuery): Promise<LinkPage>;
   /**
@@ -51,8 +62,8 @@ export interface LinkStore {
     expectedStatus: LinkStatus,
     changes: LinkChanges,
   ): Promise<UrlRecord | null>;
-  /** Marks the link deleted; false if it was unknown or already deleted. */
-  softDelete(shortUrl: string, at: Date): Promise<boolean>;
+  /** Marks the link deleted; false if it was unknown, already deleted or not the owner's. */
+  softDelete(shortUrl: string, at: Date, ownerId?: string): Promise<boolean>;
 }
 
 export interface LinkUpdate {
@@ -71,6 +82,9 @@ const moreSevere = (a: LinkStatus, b: LinkStatus) => (SEVERITY[a] >= SEVERITY[b]
  * Every change evicts the link from the cache, so redirects see it at once.
  * Codes are never freed: a deleted link keeps its document, so nobody can
  * re-register the code and inherit traffic from links already shared.
+ *
+ * Every method takes the acting user. Someone else's link answers 404, not
+ * 403, so callers can't probe which codes exist and who owns them.
  */
 export class LinkService {
   private readonly baseUrl: string;
@@ -84,15 +98,15 @@ export class LinkService {
     this.baseUrl = baseUrl;
   }
 
-  async get(shortUrl: string) {
-    const link = await this.store.findDetails(shortUrl);
+  async get(actor: Actor, shortUrl: string) {
+    const link = await this.store.findDetails(shortUrl, ownerFilter(actor));
     if (!link) throw new NotFoundError("Short URL not found");
     return this.present(link);
   }
 
-  async list(query: LinkListQuery) {
+  async list(actor: Actor, query: Omit<LinkListQuery, "ownerId">) {
     const domain = query.domain ? normalizeDomain(query.domain) : undefined;
-    const page = await this.store.list({ ...query, domain });
+    const page = await this.store.list({ ...query, domain, ownerId: ownerFilter(actor) });
     return { items: page.items.map((link) => this.present(link)), nextCursor: page.nextCursor };
   }
 
@@ -102,8 +116,8 @@ export class LinkService {
    * ("bait and switch"). The status can only get stricter here; lowering it
    * is a moderation decision.
    */
-  async update(shortUrl: string, input: LinkUpdate) {
-    const link = await this.store.findDetails(shortUrl);
+  async update(actor: Actor, shortUrl: string, input: LinkUpdate) {
+    const link = await this.store.findDetails(shortUrl, ownerFilter(actor));
     if (!link) throw new NotFoundError("Short URL not found");
     if (link.status === "blocked") throw new LinkBlockedError();
 
@@ -140,8 +154,8 @@ export class LinkService {
     return this.present(updated);
   }
 
-  async delete(shortUrl: string) {
-    const deleted = await this.store.softDelete(shortUrl, new Date());
+  async delete(actor: Actor, shortUrl: string) {
+    const deleted = await this.store.softDelete(shortUrl, new Date(), ownerFilter(actor));
     if (!deleted) throw new NotFoundError("Short URL not found");
     await this.evict(shortUrl);
     logger.info("Link deleted", { shortUrl });
@@ -159,6 +173,7 @@ export class LinkService {
       disabled: link.disabled,
       expiresAt: link.expiresAt ?? null,
       clicks: link.clicks,
+      ownerId: link.ownerId ?? null,
       createdAt: link.createdAt,
       updatedAt: link.updatedAt,
     };

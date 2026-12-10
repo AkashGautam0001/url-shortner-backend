@@ -32,6 +32,10 @@ describe("parseEnv", () => {
       RATE_LIMIT_CREATE_PER_MINUTE: 10,
       RATE_LIMIT_API_PER_MINUTE: 120,
       RATE_LIMIT_REDIRECT_PER_MINUTE: 300,
+      RATE_LIMIT_USER_CREATE_PER_MINUTE: 60,
+      RATE_LIMIT_USER_API_PER_MINUTE: 600,
+      DAILY_LINK_QUOTA: 1000,
+      ANONYMOUS_LINKS: true,
       SAFE_BROWSING_API_KEY: undefined,
       ADMIN_API_TOKEN: undefined,
       IP_HASH_SECRET: "development-only-ip-hash-secret",
@@ -57,6 +61,13 @@ describe("parseEnv", () => {
 
   it("strips trailing slashes from BASE_URL so links never get a double slash", () => {
     expect(parseEnv({ BASE_URL: "https://sho.rt//" }).BASE_URL).toBe("https://sho.rt");
+  });
+
+  it("parses ANONYMOUS_LINKS as a strict boolean", () => {
+    expect(parseEnv({ ANONYMOUS_LINKS: "false" }).ANONYMOUS_LINKS).toBe(false);
+    expect(parseEnv({ ANONYMOUS_LINKS: "true" }).ANONYMOUS_LINKS).toBe(true);
+    // "0"/"no" are rejected rather than guessed, so a typo can't silently open the API.
+    expect(() => parseEnv({ ANONYMOUS_LINKS: "no" })).toThrow(/ANONYMOUS_LINKS/);
   });
 
   it("treats empty strings as unset", () => {

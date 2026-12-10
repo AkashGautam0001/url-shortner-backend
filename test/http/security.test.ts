@@ -8,6 +8,7 @@ const buildApp = (security: Partial<SecurityOptions> = {}) => {
   const app = createApp({
     urlService: ctx.service,
     links: ctx.links,
+    accounts: ctx.accounts,
     moderation: ctx.moderation,
     health: healthyDeps(),
     security: testSecurity(security),

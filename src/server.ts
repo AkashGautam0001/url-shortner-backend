@@ -15,6 +15,9 @@ import { createApp } from "./app.js";
 import { UrlService } from "./services/url.service.js";
 import { LinkService } from "./services/link.service.js";
 import { UrlRepository } from "./repositories/url.repository.js";
+import { AccountRepository } from "./repositories/account.repository.js";
+import { RedisDailyQuota } from "./repositories/quota.repository.js";
+import { AccountService } from "./services/account.service.js";
 import { CacheRepository } from "./repositories/cache.repository.js";
 import { RedisIdCounter } from "./repositories/counter.repository.js";
 import { ShortCodeCodec } from "./shortcode/code-permutation.js";
@@ -70,7 +73,9 @@ async function main(): Promise<void> {
     safety,
     ids: new BlockIdAllocator(new RedisIdCounter(), serverConfig.ID_BLOCK_SIZE),
     codes: new ShortCodeCodec(serverConfig.SHORT_CODE_SECRET),
+    quota: new RedisDailyQuota(),
   });
+  const accounts = new AccountService(new AccountRepository());
   // If Redis lost the counter, move it past every stored id before serving.
   const maxSeq = await urlService.recoverIdCounter();
   logger.info("Short code counter checked", { maxSeq });
@@ -93,7 +98,10 @@ async function main(): Promise<void> {
     urlService,
     links,
     moderation,
+    accounts,
     adminToken: serverConfig.ADMIN_API_TOKEN,
+    anonymousLinks: serverConfig.ANONYMOUS_LINKS,
+    dailyLinkQuota: serverConfig.DAILY_LINK_QUOTA,
     health: {
       checks: { mongodb: pingDB },
       optionalChecks: { redis: pingRedis },
@@ -106,6 +114,8 @@ async function main(): Promise<void> {
         createPerMinute: serverConfig.RATE_LIMIT_CREATE_PER_MINUTE,
         apiPerMinute: serverConfig.RATE_LIMIT_API_PER_MINUTE,
         redirectPerMinute: serverConfig.RATE_LIMIT_REDIRECT_PER_MINUTE,
+        userCreatePerMinute: serverConfig.RATE_LIMIT_USER_CREATE_PER_MINUTE,
+        userApiPerMinute: serverConfig.RATE_LIMIT_USER_API_PER_MINUTE,
       },
       rateLimitStore: createRedisRateLimitStore,
     },

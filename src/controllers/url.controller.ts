@@ -2,7 +2,7 @@ import type { NextFunction, Request, Response } from "express";
 import { publicProcedure } from "../routers/trpc/context.js";
 import type { UrlService } from "../services/url.service.js";
 import type { ModerationService } from "../services/moderation.service.js";
-import { NotFoundError } from "../utils/errors/app.error.js";
+import { ForbiddenError, NotFoundError, UnauthorizedError } from "../utils/errors/app.error.js";
 import logger from "../config/logger.config.js";
 import { INTERSTITIAL_CSP, renderInterstitial } from "../views/interstitial.js";
 import {
@@ -19,13 +19,44 @@ import {
  * Services are injected (not created here) so tests can pass services
  * backed by in-memory fakes.
  */
-export const createUrlController = (urlService: UrlService, moderation: ModerationService) => ({
-  create: publicProcedure.input(createUrlSchema).mutation(({ input }) =>
-    urlService.createShortUrl(input.originalUrl, {
+export interface LinkCreationPolicy {
+  /** Allow url.create without an API key (rate limited per IP). */
+  anonymousLinks: boolean;
+  /** Default daily link quota per user (a user's own linksPerDay overrides it). */
+  dailyLinkQuota: number;
+}
+
+export const createUrlController = (
+  urlService: UrlService,
+  moderation: ModerationService,
+  policy: LinkCreationPolicy,
+) => ({
+  /**
+   * With an API key the link is owned by that user and counts against their
+   * daily quota; without one it is anonymous (if allowed) and unowned.
+   */
+  create: publicProcedure.input(createUrlSchema).mutation(({ input, ctx }) => {
+    const { auth } = ctx;
+    let owner: { userId: string; linksPerDay: number } | undefined;
+
+    if (auth.kind === "user") {
+      if (!auth.scopes.includes("links:write")) {
+        throw new ForbiddenError("This key lacks the links:write scope");
+      }
+      owner = {
+        userId: auth.user.id,
+        linksPerDay: auth.user.linksPerDay ?? policy.dailyLinkQuota,
+      };
+    } else if (auth.kind === "anonymous" && !policy.anonymousLinks) {
+      throw new UnauthorizedError("An API key is required to create links");
+    }
+
+    return urlService.createShortUrl(input.originalUrl, {
       alias: input.alias,
       expiresAt: input.expiresAt,
-    }),
-  ),
+      owner,
+    });
+  }),
 
   getOriginalUrl: publicProcedure
     .input(getOriginalUrlSchema)

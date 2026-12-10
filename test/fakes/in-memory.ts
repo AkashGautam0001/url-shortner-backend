@@ -27,7 +27,15 @@ import {
   type LinkPage,
   type LinkStore,
 } from "../../src/services/link.service.js";
-import { BadRequestError } from "../../src/utils/errors/app.error.js";
+import { BadRequestError, ConflictError } from "../../src/utils/errors/app.error.js";
+import {
+  AccountService,
+  type AccountStore,
+  type ApiKeyRecord,
+  type UserRecord,
+} from "../../src/services/account.service.js";
+import type { UserRole, UserStatus } from "../../src/models/account.model.js";
+import type { DailyQuota } from "../../src/services/url.service.js";
 import type {
   NewUrl,
   ResolvedUrl,
@@ -45,6 +53,10 @@ export interface StoredLink extends UrlRecord {
 
 const isLive = (link: StoredLink | undefined): link is StoredLink =>
   link !== undefined && link.deletedAt === undefined;
+
+/** Same rule as the repository: undefined = any owner (admin). */
+const ownedBy = (link: StoredLink, ownerId: string | undefined) =>
+  ownerId === undefined || link.ownerId === ownerId;
 
 /** In-memory UrlStore + LinkStore: behaves like MongoDB for the operations the services use. */
 export class InMemoryUrlStore implements UrlStore, LinkStore {
@@ -81,13 +93,13 @@ export class InMemoryUrlStore implements UrlStore, LinkStore {
     return link;
   }
 
-  async findDetails(shortUrl: string): Promise<UrlRecord | null> {
+  async findDetails(shortUrl: string, ownerId?: string): Promise<UrlRecord | null> {
     const record = this.records.get(shortUrl);
-    return isLive(record) ? { ...record } : null;
+    return isLive(record) && ownedBy(record, ownerId) ? { ...record } : null;
   }
 
   /** Newest first; the cursor is the numeric id of the last item. */
-  async list({ limit, cursor, status, domain }: LinkListQuery): Promise<LinkPage> {
+  async list({ limit, cursor, status, domain, ownerId }: LinkListQuery): Promise<LinkPage> {
     let before = Infinity;
     if (cursor !== undefined) {
       before = Number(cursor);
@@ -95,6 +107,7 @@ export class InMemoryUrlStore implements UrlStore, LinkStore {
     }
     const rows = [...this.records.values()]
       .filter(isLive)
+      .filter((link) => ownedBy(link, ownerId))
       .filter((link) => Number(link.id) < before)
       .filter((link) => !status || link.status === status)
       .filter((link) => !domain || domainSuffixes(link.domain).includes(domain))
@@ -122,9 +135,9 @@ export class InMemoryUrlStore implements UrlStore, LinkStore {
     return { ...record };
   }
 
-  async softDelete(shortUrl: string, at: Date): Promise<boolean> {
+  async softDelete(shortUrl: string, at: Date, ownerId?: string): Promise<boolean> {
     const record = this.records.get(shortUrl);
-    if (!isLive(record)) return false;
+    if (!isLive(record) || !ownedBy(record, ownerId)) return false;
     record.deletedAt = at;
     return true;
   }
@@ -326,6 +339,108 @@ export class FakeThreatChecker implements ThreatChecker {
   }
 }
 
+/** In-memory AccountStore with the same uniqueness and conditional-update rules as MongoDB. */
+export class InMemoryAccountStore implements AccountStore {
+  readonly users = new Map<string, UserRecord>();
+  readonly keys = new Map<string, ApiKeyRecord>();
+  touches = 0;
+  private nextId = 1;
+
+  /** 24-hex ids, so they pass the same ObjectId validation as real ones. */
+  private newId() {
+    return (this.nextId++).toString(16).padStart(24, "0");
+  }
+
+  async createUser(user: {
+    email: string;
+    name?: string;
+    role: UserRole;
+    linksPerDay?: number;
+  }): Promise<UserRecord> {
+    if ([...this.users.values()].some((u) => u.email === user.email)) {
+      throw new ConflictError("A user with this email already exists");
+    }
+    const record: UserRecord = {
+      id: this.newId(),
+      status: "active",
+      createdAt: new Date(),
+      ...user,
+    };
+    this.users.set(record.id, record);
+    return { ...record };
+  }
+
+  async findUser(userId: string): Promise<UserRecord | null> {
+    const user = this.users.get(userId);
+    return user ? { ...user } : null;
+  }
+
+  async setUserStatus(userId: string, status: UserStatus): Promise<boolean> {
+    const user = this.users.get(userId);
+    if (!user) return false;
+    user.status = status;
+    return true;
+  }
+
+  async createKey(key: Omit<ApiKeyRecord, "id" | "createdAt">): Promise<ApiKeyRecord> {
+    if ([...this.keys.values()].some((k) => k.lookupId === key.lookupId)) {
+      throw new ConflictError("Duplicate lookup id");
+    }
+    const record: ApiKeyRecord = { ...key, id: this.newId(), createdAt: new Date() };
+    this.keys.set(record.id, record);
+    return { ...record };
+  }
+
+  async findKeyByLookupId(lookupId: string): Promise<ApiKeyRecord | null> {
+    const key = [...this.keys.values()].find((k) => k.lookupId === lookupId);
+    return key ? { ...key } : null;
+  }
+
+  async listKeys(userId: string): Promise<ApiKeyRecord[]> {
+    return [...this.keys.values()]
+      .filter((k) => k.userId === userId)
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+      .map((k) => ({ ...k }));
+  }
+
+  async revokeKey(userId: string, keyId: string, at: Date): Promise<boolean> {
+    const key = this.keys.get(keyId);
+    if (!key || key.userId !== userId || key.revokedAt) return false;
+    key.revokedAt = at;
+    return true;
+  }
+
+  async touchKey(keyId: string, at: Date, olderThan: Date): Promise<void> {
+    const key = this.keys.get(keyId);
+    if (!key || (key.lastUsedAt && key.lastUsedAt >= olderThan)) return;
+    key.lastUsedAt = at;
+    this.touches += 1;
+  }
+}
+
+/** Per-user counters without the day boundary; `failing` simulates Redis being down. */
+export class InMemoryDailyQuota implements DailyQuota {
+  readonly counts = new Map<string, number>();
+  failing = false;
+
+  async consume(userId: string): Promise<number> {
+    if (this.failing) throw new Error("quota store unavailable");
+    const count = (this.counts.get(userId) ?? 0) + 1;
+    this.counts.set(userId, count);
+    return count;
+  }
+
+  async release(userId: string): Promise<void> {
+    if (this.failing) throw new Error("quota store unavailable");
+    this.counts.set(userId, Math.max(0, (this.counts.get(userId) ?? 0) - 1));
+  }
+
+  async used(userId: string): Promise<number> {
+    if (this.failing) throw new Error("quota store unavailable");
+    return this.counts.get(userId) ?? 0;
+  }
+}
+
 export const TEST_BASE_URL = "https://sho.rt";
 export const TEST_IP_HASH_SECRET = "test-ip-hash-secret-0123456789";
 export const TEST_SHORT_CODE_SECRET = "test-short-code-secret-0123456789abcdef";
@@ -347,12 +462,16 @@ export function createInMemoryService(
   const moderationStore = new InMemoryModerationStore(store.records);
   const threatChecker = options.threatChecker ?? null;
   const safety = new UrlSafetyService(moderationStore, threatChecker);
+  const quota = new InMemoryDailyQuota();
+  const accountStore = new InMemoryAccountStore();
+  const accounts = new AccountService(accountStore);
   const service = new UrlService({
     store,
     cache,
     safety,
     ids,
     codes: options.codes ?? testCodec,
+    quota,
     baseUrl: TEST_BASE_URL,
   });
   const moderation = new ModerationService(moderationStore, cache, threatChecker, {
@@ -360,7 +479,20 @@ export function createInMemoryService(
     ipHashSecret: TEST_IP_HASH_SECRET,
   });
   const links = new LinkService(store, cache, safety, TEST_BASE_URL);
-  return { store, cache, counter, ids, moderationStore, safety, service, links, moderation };
+  return {
+    store,
+    cache,
+    counter,
+    ids,
+    moderationStore,
+    safety,
+    service,
+    links,
+    moderation,
+    quota,
+    accountStore,
+    accounts,
+  };
 }
 
 /** Health dependencies where every check passes and no shutdown is in progress. */

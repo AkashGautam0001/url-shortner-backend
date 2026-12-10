@@ -18,6 +18,16 @@ const escapeRegex = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$
 
 const NOT_DELETED = { deletedAt: { $exists: false } };
 
+/**
+ * Filter for "links of this owner". undefined = no owner restriction (admins).
+ * An id that is not an ObjectId can own nothing, so it returns null: the
+ * caller answers "not found" without querying.
+ */
+function ownerClause(ownerId: string | undefined): QueryFilter<IUrl> | null {
+  if (ownerId === undefined) return {};
+  return isValidObjectId(ownerId) ? { ownerId: new Types.ObjectId(ownerId) } : null;
+}
+
 /** A urls document as returned by .lean(). Older documents may lack the newer fields. */
 interface LeanUrl {
   _id: Types.ObjectId;
@@ -29,6 +39,7 @@ interface LeanUrl {
   statusReason?: string;
   expiresAt?: Date;
   disabled?: boolean;
+  ownerId?: Types.ObjectId;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -46,6 +57,7 @@ const toRecord = (url: LeanUrl) =>
     statusReason: url.statusReason,
     expiresAt: url.expiresAt,
     disabled: url.disabled ?? false,
+    ownerId: url.ownerId?.toString(),
     createdAt: url.createdAt,
     updatedAt: url.updatedAt,
   }) satisfies UrlRecord;
@@ -107,8 +119,10 @@ export class UrlRepository implements UrlStore, LinkStore {
     await Url.updateOne({ shortUrl }, { $inc: { clicks: 1 } });
   }
 
-  async findDetails(shortUrl: string): Promise<UrlRecord | null> {
-    const url = await Url.findOne({ shortUrl, ...NOT_DELETED }).lean<LeanUrl>();
+  async findDetails(shortUrl: string, ownerId?: string): Promise<UrlRecord | null> {
+    const owner = ownerClause(ownerId);
+    if (!owner) return null;
+    const url = await Url.findOne({ shortUrl, ...NOT_DELETED, ...owner }).lean<LeanUrl>();
     return url ? toRecord(url) : null;
   }
 
@@ -117,8 +131,10 @@ export class UrlRepository implements UrlStore, LinkStore {
    * Unlike skip/offset, every page costs the same (an index seek, not a scan
    * of all earlier rows), and inserts between requests don't shift pages.
    */
-  async list({ limit, cursor, status, domain }: LinkListQuery): Promise<LinkPage> {
-    const filter: QueryFilter<IUrl> = { ...NOT_DELETED };
+  async list({ limit, cursor, status, domain, ownerId }: LinkListQuery): Promise<LinkPage> {
+    const owner = ownerClause(ownerId);
+    if (!owner) return { items: [], nextCursor: null };
+    const filter: QueryFilter<IUrl> = { ...NOT_DELETED, ...owner };
     if (status) filter.status = statusFilter(status);
     if (domain) {
       const key = toDomainKey(domain);
@@ -166,8 +182,13 @@ export class UrlRepository implements UrlStore, LinkStore {
     return updated ? toRecord(updated) : null;
   }
 
-  async softDelete(shortUrl: string, at: Date): Promise<boolean> {
-    const result = await Url.updateOne({ shortUrl, ...NOT_DELETED }, { $set: { deletedAt: at } });
+  async softDelete(shortUrl: string, at: Date, ownerId?: string): Promise<boolean> {
+    const owner = ownerClause(ownerId);
+    if (!owner) return false;
+    const result = await Url.updateOne(
+      { shortUrl, ...NOT_DELETED, ...owner },
+      { $set: { deletedAt: at } },
+    );
     return result.matchedCount > 0;
   }
 }

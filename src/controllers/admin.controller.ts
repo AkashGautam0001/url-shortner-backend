@@ -1,5 +1,11 @@
 import { adminProcedure } from "../routers/trpc/context.js";
 import type { ModerationService } from "../services/moderation.service.js";
+import type { AccountService } from "../services/account.service.js";
+import {
+  createUserSchema,
+  setUserStatusSchema,
+  userRefSchema,
+} from "../validators/account.validator.js";
 import {
   blockDomainSchema,
   listReportsSchema,
@@ -8,8 +14,20 @@ import {
   unblockDomainSchema,
 } from "../validators/url.validator.js";
 
-/** Moderation endpoints. Every procedure requires `Authorization: Bearer <ADMIN_API_TOKEN>`. */
-export const createAdminController = (moderation: ModerationService) => ({
+/** Admin endpoints: the ADMIN_API_TOKEN or a user with the admin role. */
+export const createAdminController = (moderation: ModerationService, accounts: AccountService) => ({
+  /** Creates a user and returns their first API key (shown once). */
+  createUser: adminProcedure
+    .input(createUserSchema)
+    .mutation(({ input }) => accounts.createUser(input)),
+
+  getUser: adminProcedure.input(userRefSchema).query(({ input }) => accounts.getUser(input.userId)),
+
+  /** Suspending a user stops all their keys at once; their links keep working. */
+  setUserStatus: adminProcedure
+    .input(setUserStatusSchema)
+    .mutation(({ input }) => accounts.setUserStatus(input.userId, input.status)),
+
   /** Blocks the domain and all its subdomains, including links that already exist. */
   blockDomain: adminProcedure
     .input(blockDomainSchema)

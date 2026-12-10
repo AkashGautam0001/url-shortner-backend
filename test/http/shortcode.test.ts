@@ -21,6 +21,7 @@ describe("Short codes and aliases over HTTP", () => {
     app = createApp({
       urlService: ctx.service,
       links: ctx.links,
+      accounts: ctx.accounts,
       moderation: ctx.moderation,
       health: healthyDeps(),
       security: testSecurity(),

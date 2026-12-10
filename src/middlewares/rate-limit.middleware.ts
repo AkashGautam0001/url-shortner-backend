@@ -1,11 +1,15 @@
 import type { Request, RequestHandler, Response } from "express";
-import { rateLimit, type Store } from "express-rate-limit";
+import { ipKeyGenerator, rateLimit, type Store } from "express-rate-limit";
 import logger from "../config/logger.config.js";
+import { getAuth } from "./auth.middleware.js";
 
 export interface RateLimitConfig {
   createPerMinute: number;
   apiPerMinute: number;
   redirectPerMinute: number;
+  /** Budgets for requests made with an API key, counted per user. Default: the IP budgets. */
+  userCreatePerMinute?: number;
+  userApiPerMinute?: number;
 }
 
 /** Builds a shared store per limiter (Redis in production). Omit for in-memory. */
@@ -55,10 +59,20 @@ export function createRateLimiters(
   config: RateLimitConfig,
   storeFactory?: RateLimitStoreFactory,
 ): RateLimiters {
-  const limiter = (name: string, limit: number) =>
+  /**
+   * Requests with a valid API key are counted per USER, not per key or IP:
+   * per key, someone could create ten keys for ten budgets; per IP, a
+   * customer's servers behind one NAT would share a budget with strangers.
+   * Everyone else is counted per IP (IPv6 grouped by /56).
+   */
+  const limiter = (name: string, ipLimit: number, userLimit = ipLimit) =>
     rateLimit({
       windowMs: 60_000,
-      limit,
+      limit: (_req, res) => (getAuth(res).kind === "user" ? userLimit : ipLimit),
+      keyGenerator: (req, res) => {
+        const auth = getAuth(res);
+        return auth.kind === "user" ? `user:${auth.user.id}` : ipKeyGenerator(req.ip ?? "", 56);
+      },
       identifier: name,
       standardHeaders: "draft-8",
       legacyHeaders: false,
@@ -68,9 +82,9 @@ export function createRateLimiters(
     });
 
   return {
-    create: limiter("create", config.createPerMinute),
+    create: limiter("create", config.createPerMinute, config.userCreatePerMinute),
     report: limiter("report", config.createPerMinute),
-    api: limiter("api", config.apiPerMinute),
+    api: limiter("api", config.apiPerMinute, config.userApiPerMinute),
     redirect: limiter("redirect", config.redirectPerMinute),
   };
 }

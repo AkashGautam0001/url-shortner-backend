@@ -23,6 +23,7 @@ describe("Trust and safety over HTTP", () => {
     createApp({
       urlService: ctx.service,
       links: ctx.links,
+      accounts: ctx.accounts,
       moderation: ctx.moderation,
       adminToken: ADMIN_TOKEN,
       health: healthyDeps(),
@@ -183,21 +184,22 @@ describe("Trust and safety over HTTP", () => {
 
   describe("admin API", () => {
     it.each([
-      ["no header", undefined],
-      ["wrong token", "Bearer wrong-token"],
-      ["wrong scheme", `Basic ${ADMIN_TOKEN}`],
-    ])("rejects requests with %s", async (_name, header) => {
+      ["no header", undefined, "Admin access required"],
+      ["wrong token", "Bearer wrong-token", "Invalid, revoked or unrecognised credentials"],
+      ["wrong scheme", `Basic ${ADMIN_TOKEN}`, "Invalid, revoked or unrecognised credentials"],
+    ])("rejects requests with %s", async (_name, header, message) => {
       const req = request(app).post("/trpc/admin.rescan");
       if (header) req.set("Authorization", header);
       const res = await req.send({});
       expect(res.status).toBe(401);
-      expect(res.body.error.message).toBe("Admin token required");
+      expect(res.body.error.message).toBe(message);
     });
 
     it("is disabled entirely when no admin token is configured", async () => {
       app = createApp({
         urlService: ctx.service,
         links: ctx.links,
+        accounts: ctx.accounts,
         moderation: ctx.moderation,
         health: healthyDeps(),
         security: testSecurity(),

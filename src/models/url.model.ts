@@ -1,4 +1,4 @@
-import mongoose, { type Document, Schema } from "mongoose";
+import mongoose, { type Document, Schema, type Types } from "mongoose";
 import type { LinkStatus } from "../services/safety.service.js";
 
 export interface IUrl extends Document {
@@ -20,6 +20,8 @@ export interface IUrl extends Document {
   disabled?: boolean;
   /** Soft delete: the code stays taken forever. */
   deletedAt?: Date;
+  /** User who created it; absent for anonymous links. */
+  ownerId?: Types.ObjectId;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -44,6 +46,7 @@ const urlSchema = new Schema<IUrl>(
     expiresAt: { type: Date },
     disabled: { type: Boolean },
     deletedAt: { type: Date },
+    ownerId: { type: Schema.Types.ObjectId, ref: "User" },
   },
   { timestamps: true },
 );
@@ -56,6 +59,8 @@ urlSchema.index({ status: 1, _id: -1 });
 // Domain-wide blocks and domain filters: exact match or prefix regex
 // ("^com\.evil\.") both use this index, already sorted for listing.
 urlSchema.index({ domainKey: 1, _id: -1 });
+// "My links", newest first. Sparse: anonymous links have no owner.
+urlSchema.index({ ownerId: 1, _id: -1 }, { sparse: true });
 // Re-scan job: oldest-scanned, non-blocked links first.
 urlSchema.index({ status: 1, lastScannedAt: 1 });
 // Counter recovery: highest seq in one index read. Sparse: aliases have none.

@@ -8,6 +8,7 @@ import {
   LinkDisabledError,
   LinkExpiredError,
   NotFoundError,
+  QuotaExceededError,
   ServiceUnavailableError,
   UnsafeUrlError,
 } from "../utils/errors/app.error.js";
@@ -37,6 +38,8 @@ export interface UrlRecord {
   statusReason?: string;
   expiresAt?: Date;
   disabled: boolean;
+  /** Absent for links created without an API key. */
+  ownerId?: string;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -66,6 +69,7 @@ export interface NewUrl {
   /** Counter id behind a generated code (absent for aliases); used to recover the counter. */
   seq?: number;
   expiresAt?: Date;
+  ownerId?: string;
 }
 
 /**
@@ -97,6 +101,18 @@ export interface CreateOptions {
   alias?: string;
   /** After this time the link answers 410 Gone. */
   expiresAt?: Date;
+  /** The API-key user creating the link: owns it and spends their daily quota. */
+  owner?: { userId: string; linksPerDay: number };
+}
+
+/** Links created per user per day (Redis in production). */
+export interface DailyQuota {
+  /** Counts one link for today and returns today's total, including it. */
+  consume(userId: string): Promise<number>;
+  /** Gives one back, when the create that consumed it failed. */
+  release(userId: string): Promise<void>;
+  /** Today's total so far. */
+  used(userId: string): Promise<number>;
 }
 
 /** Decides whether a destination is safe to shorten (UrlSafetyService in production). */
@@ -110,6 +126,8 @@ export interface UrlServiceDeps {
   safety: DestinationChecker;
   ids: IdAllocator;
   codes: ShortCodeEncoder;
+  /** Omit to disable per-user daily quotas. */
+  quota?: DailyQuota;
   baseUrl?: string;
 }
 
@@ -119,6 +137,7 @@ export class UrlService {
   private readonly safety: DestinationChecker;
   private readonly ids: IdAllocator;
   private readonly codes: ShortCodeEncoder;
+  private readonly quota: DailyQuota | undefined;
   private readonly baseUrl: string;
 
   constructor(deps: UrlServiceDeps) {
@@ -127,6 +146,7 @@ export class UrlService {
     this.safety = deps.safety;
     this.ids = deps.ids;
     this.codes = deps.codes;
+    this.quota = deps.quota;
     this.baseUrl = deps.baseUrl ?? serverConfig.BASE_URL;
   }
 
@@ -136,7 +156,7 @@ export class UrlService {
    * Suspicious-but-allowed destinations are created as "flagged" and the
    * reasons are returned as warnings.
    */
-  async createShortUrl(originalUrl: string, { alias, expiresAt }: CreateOptions = {}) {
+  async createShortUrl(originalUrl: string, { alias, expiresAt, owner }: CreateOptions = {}) {
     const verdict = await this.safety.assess(originalUrl);
     if (verdict.status === "blocked") {
       logger.warn("Rejected unsafe destination", {
@@ -154,10 +174,20 @@ export class UrlService {
       statusReason,
       lastScannedAt: verdict.scanned ? new Date() : undefined,
       expiresAt,
+      ownerId: owner?.userId,
     };
-    const url = alias
-      ? await this.insertWithAlias(fields, alias)
-      : await this.insertWithGeneratedCode(fields);
+
+    // Unsafe destinations are refused above without spending quota.
+    const quotaHeld = owner ? await this.consumeQuota(owner) : false;
+    let url: UrlRecord;
+    try {
+      url = alias
+        ? await this.insertWithAlias(fields, alias)
+        : await this.insertWithGeneratedCode(fields);
+    } catch (error) {
+      if (quotaHeld && owner) await this.releaseQuota(owner.userId);
+      throw error;
+    }
     const shortUrl = url.shortUrl;
     await this.warmCache({
       originalUrl,
@@ -221,6 +251,43 @@ export class UrlService {
 
     await this.warmCache(link);
     return link;
+  }
+
+  /** Today's link count for a user (0 when quotas are off or Redis is down). */
+  async quotaUsed(userId: string): Promise<number> {
+    if (!this.quota) return 0;
+    try {
+      return await this.quota.used(userId);
+    } catch {
+      return 0;
+    }
+  }
+
+  /**
+   * Returns true when a unit was taken (and must be released if the create
+   * fails). Fails OPEN like the rate limiters: a Redis outage must not stop
+   * paying users from creating links.
+   */
+  private async consumeQuota(owner: NonNullable<CreateOptions["owner"]>): Promise<boolean> {
+    if (!this.quota) return false;
+    let used: number;
+    try {
+      used = await this.quota.consume(owner.userId);
+    } catch (error) {
+      logger.warn("Quota check failed, allowing the request", { message: errorMessage(error) });
+      return false;
+    }
+    if (used > owner.linksPerDay) {
+      await this.releaseQuota(owner.userId);
+      throw new QuotaExceededError(owner.linksPerDay);
+    }
+    return true;
+  }
+
+  private async releaseQuota(userId: string): Promise<void> {
+    await this.quota?.release(userId).catch((error: unknown) => {
+      logger.warn("Quota release failed", { userId, message: errorMessage(error) });
+    });
   }
 
   /**

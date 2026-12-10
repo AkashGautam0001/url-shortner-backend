@@ -10,6 +10,8 @@ import {
 } from "../../src/utils/errors/app.error.js";
 import { createInMemoryService, FakeThreatChecker, TEST_BASE_URL } from "../fakes/in-memory.js";
 
+const ADMIN = { isAdmin: true } as const;
+
 const inOneHour = () => new Date(Date.now() + 60 * 60 * 1000);
 
 describe("UrlService expiry, disabled links and negative caching", () => {
@@ -102,7 +104,7 @@ describe("LinkService", () => {
       const code = await create("https://example.com/a", "details");
       await ctx.service.recordClick(code);
 
-      await expect(ctx.links.get(code)).resolves.toMatchObject({
+      await expect(ctx.links.get(ADMIN, code)).resolves.toMatchObject({
         shortUrl: "details",
         fullUrl: `${TEST_BASE_URL}/details`,
         originalUrl: "https://example.com/a",
@@ -115,10 +117,10 @@ describe("LinkService", () => {
     });
 
     it("404s for unknown and deleted links", async () => {
-      await expect(ctx.links.get("nope")).rejects.toBeInstanceOf(NotFoundError);
+      await expect(ctx.links.get(ADMIN, "nope")).rejects.toBeInstanceOf(NotFoundError);
       const code = await create("https://example.com");
-      await ctx.links.delete(code);
-      await expect(ctx.links.get(code)).rejects.toBeInstanceOf(NotFoundError);
+      await ctx.links.delete(ADMIN, code);
+      await expect(ctx.links.get(ADMIN, code)).rejects.toBeInstanceOf(NotFoundError);
     });
   });
 
@@ -131,7 +133,7 @@ describe("LinkService", () => {
       let cursor: string | undefined;
       let pages = 0;
       do {
-        const page = await ctx.links.list({ limit: 3, cursor });
+        const page = await ctx.links.list(ADMIN, { limit: 3, cursor });
         seen.push(...page.items.map((link) => link.shortUrl));
         cursor = page.nextCursor ?? undefined;
         pages++;
@@ -143,7 +145,7 @@ describe("LinkService", () => {
 
     it("returns no cursor when the last page is exactly full", async () => {
       for (let i = 0; i < 3; i++) await create(`https://example.com/${i}`);
-      expect((await ctx.links.list({ limit: 3 })).nextCursor).toBeNull();
+      expect((await ctx.links.list(ADMIN, { limit: 3 })).nextCursor).toBeNull();
     });
 
     it("filters by status and by domain (including subdomains)", async () => {
@@ -152,33 +154,33 @@ describe("LinkService", () => {
       await create("https://other.org/c");
       await create("https://invoice.zip/d"); // flagged
 
-      const byDomain = await ctx.links.list({ limit: 10, domain: "Example.com" });
+      const byDomain = await ctx.links.list(ADMIN, { limit: 10, domain: "Example.com" });
       expect(byDomain.items.map((l) => l.originalUrl).sort()).toEqual([
         "https://docs.example.com/b",
         "https://example.com/a",
       ]);
 
-      const flagged = await ctx.links.list({ limit: 10, status: "flagged" });
+      const flagged = await ctx.links.list(ADMIN, { limit: 10, status: "flagged" });
       expect(flagged.items.map((l) => l.originalUrl)).toEqual(["https://invoice.zip/d"]);
     });
 
     it("leaves deleted links out", async () => {
       const code = await create("https://example.com/a");
       await create("https://example.com/b");
-      await ctx.links.delete(code);
+      await ctx.links.delete(ADMIN, code);
 
-      const page = await ctx.links.list({ limit: 10 });
+      const page = await ctx.links.list(ADMIN, { limit: 10 });
       expect(page.items.map((l) => l.shortUrl)).not.toContain(code);
       expect(page.items).toHaveLength(1);
     });
 
     it("rejects a malformed cursor and an invalid domain", async () => {
-      await expect(ctx.links.list({ limit: 10, cursor: "garbage" })).rejects.toBeInstanceOf(
+      await expect(ctx.links.list(ADMIN, { limit: 10, cursor: "garbage" })).rejects.toBeInstanceOf(
         BadRequestError,
       );
-      await expect(ctx.links.list({ limit: 10, domain: "not a domain" })).rejects.toBeInstanceOf(
-        BadRequestError,
-      );
+      await expect(
+        ctx.links.list(ADMIN, { limit: 10, domain: "not a domain" }),
+      ).rejects.toBeInstanceOf(BadRequestError);
     });
   });
 
@@ -187,7 +189,9 @@ describe("LinkService", () => {
       const code = await create("https://example.com/old");
       expect(ctx.cache.mappings.has(code)).toBe(true);
 
-      const updated = await ctx.links.update(code, { originalUrl: "https://example.org/new" });
+      const updated = await ctx.links.update(ADMIN, code, {
+        originalUrl: "https://example.org/new",
+      });
 
       expect(updated).toMatchObject({
         originalUrl: "https://example.org/new",
@@ -204,10 +208,10 @@ describe("LinkService", () => {
       threats.threats.set("https://phish.example/login", ["SOCIAL_ENGINEERING"]);
 
       await expect(
-        ctx.links.update(code, { originalUrl: "https://phish.example/login" }),
+        ctx.links.update(ADMIN, code, { originalUrl: "https://phish.example/login" }),
       ).rejects.toBeInstanceOf(UnsafeUrlError);
       await expect(
-        ctx.links.update(code, { originalUrl: "http://169.254.169.254/" }),
+        ctx.links.update(ADMIN, code, { originalUrl: "http://169.254.169.254/" }),
       ).rejects.toBeInstanceOf(UnsafeUrlError);
 
       expect(ctx.store.records.get(code)?.originalUrl).toBe("https://example.com/promo");
@@ -216,7 +220,9 @@ describe("LinkService", () => {
     it("flags a link moved to a suspicious destination", async () => {
       const code = await create("https://example.com/");
 
-      const updated = await ctx.links.update(code, { originalUrl: "https://invoice.zip/pay" });
+      const updated = await ctx.links.update(ADMIN, code, {
+        originalUrl: "https://invoice.zip/pay",
+      });
 
       expect(updated.status).toBe("flagged");
       expect(updated.statusReason).toBe('Top-level domain ".zip" is frequently used for abuse');
@@ -226,7 +232,7 @@ describe("LinkService", () => {
       const code = await create("https://example.com/");
       await ctx.moderation.setLinkStatus(code, "flagged", "Reported by 3 users, pending review");
 
-      const updated = await ctx.links.update(code, { originalUrl: "https://example.org/" });
+      const updated = await ctx.links.update(ADMIN, code, { originalUrl: "https://example.org/" });
 
       expect(updated.status).toBe("flagged");
       expect(updated.statusReason).toBe("Reported by 3 users, pending review");
@@ -236,7 +242,7 @@ describe("LinkService", () => {
       const code = await create("https://example.com/");
       await ctx.moderation.setLinkStatus(code, "blocked", "phishing");
 
-      await expect(ctx.links.update(code, { disabled: false })).rejects.toBeInstanceOf(
+      await expect(ctx.links.update(ADMIN, code, { disabled: false })).rejects.toBeInstanceOf(
         LinkBlockedError,
       );
     });
@@ -251,7 +257,7 @@ describe("LinkService", () => {
       });
 
       await expect(
-        ctx.links.update(code, { originalUrl: "https://example.org/" }),
+        ctx.links.update(ADMIN, code, { originalUrl: "https://example.org/" }),
       ).rejects.toBeInstanceOf(ConflictError);
       expect(ctx.store.records.get(code)).toMatchObject({
         status: "blocked",
@@ -262,10 +268,10 @@ describe("LinkService", () => {
     it("disables and re-enables a link", async () => {
       const code = await create("https://example.com/");
 
-      await ctx.links.update(code, { disabled: true });
+      await ctx.links.update(ADMIN, code, { disabled: true });
       await expect(ctx.service.getOriginalUrl(code)).rejects.toBeInstanceOf(LinkDisabledError);
 
-      await ctx.links.update(code, { disabled: false });
+      await ctx.links.update(ADMIN, code, { disabled: false });
       await expect(ctx.service.getOriginalUrl(code)).resolves.toBeDefined();
     });
 
@@ -273,12 +279,12 @@ describe("LinkService", () => {
       const code = await create("https://example.com/");
       const expiresAt = inOneHour();
 
-      expect((await ctx.links.update(code, { expiresAt })).expiresAt).toEqual(expiresAt);
-      expect((await ctx.links.update(code, { expiresAt: null })).expiresAt).toBeNull();
+      expect((await ctx.links.update(ADMIN, code, { expiresAt })).expiresAt).toEqual(expiresAt);
+      expect((await ctx.links.update(ADMIN, code, { expiresAt: null })).expiresAt).toBeNull();
     });
 
     it("404s for unknown and deleted links", async () => {
-      await expect(ctx.links.update("nope", { disabled: true })).rejects.toBeInstanceOf(
+      await expect(ctx.links.update(ADMIN, "nope", { disabled: true })).rejects.toBeInstanceOf(
         NotFoundError,
       );
     });
@@ -288,7 +294,10 @@ describe("LinkService", () => {
     it("soft-deletes: the link 404s, the cache is evicted, the code stays taken", async () => {
       const code = await create("https://example.com/", "spring-sale");
 
-      await expect(ctx.links.delete(code)).resolves.toEqual({ shortUrl: code, deleted: true });
+      await expect(ctx.links.delete(ADMIN, code)).resolves.toEqual({
+        shortUrl: code,
+        deleted: true,
+      });
 
       expect(ctx.cache.mappings.has(code)).toBe(false);
       await expect(ctx.service.getOriginalUrl(code)).rejects.toBeInstanceOf(NotFoundError);
@@ -300,9 +309,9 @@ describe("LinkService", () => {
 
     it("can't be reported or deleted twice", async () => {
       const code = await create("https://example.com/");
-      await ctx.links.delete(code);
+      await ctx.links.delete(ADMIN, code);
 
-      await expect(ctx.links.delete(code)).rejects.toBeInstanceOf(NotFoundError);
+      await expect(ctx.links.delete(ADMIN, code)).rejects.toBeInstanceOf(NotFoundError);
       await expect(
         ctx.moderation.report({ shortUrl: code, reason: "spam", reporterIp: "1.1.1.1" }),
       ).rejects.toBeInstanceOf(NotFoundError);
@@ -315,7 +324,7 @@ describe("LinkService", () => {
     const deleted = await create("https://example.com/deleted");
     const expired = await create("https://example.com/expired");
     threats.failWith = null;
-    await ctx.links.delete(deleted);
+    await ctx.links.delete(ADMIN, deleted);
     ctx.store.records.get(expired)!.expiresAt = new Date(Date.now() - 1000);
 
     await expect(ctx.moderation.rescan()).resolves.toEqual({ scanned: 1, blocked: 0 });

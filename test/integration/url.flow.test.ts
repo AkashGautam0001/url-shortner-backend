@@ -11,6 +11,10 @@ import {
   redisClient,
 } from "../../src/config/redis.js";
 import { Url } from "../../src/models/url.model.js";
+import { AccountRepository } from "../../src/repositories/account.repository.js";
+import { RedisDailyQuota } from "../../src/repositories/quota.repository.js";
+import { ApiKey, User } from "../../src/models/account.model.js";
+import { AccountService } from "../../src/services/account.service.js";
 import { AbuseReport, BlockedDomain } from "../../src/models/moderation.model.js";
 import { CacheRepository } from "../../src/repositories/cache.repository.js";
 import { RedisIdCounter } from "../../src/repositories/counter.repository.js";
@@ -40,6 +44,7 @@ const buildService = (idBlockSize = 1) =>
     safety: new UrlSafetyService(new ModerationRepository(), null),
     ids: new BlockIdAllocator(new RedisIdCounter(), idBlockSize),
     codes: codec,
+    quota: new RedisDailyQuota(),
   });
 
 const buildApp = (
@@ -55,11 +60,13 @@ const buildApp = (
       cache,
       new UrlSafetyService(moderationRepository, null),
     ),
+    accounts: new AccountService(new AccountRepository()),
     moderation: new ModerationService(moderationRepository, cache, null, {
       reportsToFlag: 2,
       ipHashSecret: "integration-ip-hash-secret",
     }),
     adminToken: ADMIN_TOKEN,
+    dailyLinkQuota: 3,
     health: {
       checks: { mongodb: pingDB },
       optionalChecks: { redis: pingRedis },
@@ -88,7 +95,13 @@ describe("URL flow (MongoDB + Redis)", () => {
   beforeAll(async () => {
     await connectDB();
     await initRedis();
-    await Promise.all([Url.syncIndexes(), BlockedDomain.syncIndexes(), AbuseReport.syncIndexes()]);
+    await Promise.all([
+      Url.syncIndexes(),
+      BlockedDomain.syncIndexes(),
+      AbuseReport.syncIndexes(),
+      User.syncIndexes(),
+      ApiKey.syncIndexes(),
+    ]);
     app = buildApp({ createPerMinute: 1_000, apiPerMinute: 1_000, redirectPerMinute: 1_000 });
   });
 
@@ -102,6 +115,8 @@ describe("URL flow (MongoDB + Redis)", () => {
       Url.deleteMany({}),
       BlockedDomain.deleteMany({}),
       AbuseReport.deleteMany({}),
+      User.deleteMany({}),
+      ApiKey.deleteMany({}),
     ]);
     await redisClient.flushDb();
   });
@@ -475,6 +490,71 @@ describe("URL flow (MongoDB + Redis)", () => {
       const res = await request(app).get(`/${shortUrl}`);
       expect(res.status).toBe(302);
       expect(res.headers.location).toBe("https://example.com/legacy");
+    });
+  });
+
+  describe("accounts and API keys", () => {
+    const createUser = async (email: string) => {
+      const res = await request(app)
+        .post("/trpc/admin.createUser")
+        .set("Authorization", `Bearer ${ADMIN_TOKEN}`)
+        .send({ email });
+      expect(res.status).toBe(200);
+      return res.body.result.data as { user: { id: string }; apiKey: { apiKey: string } };
+    };
+
+    const createAs = (key: string, originalUrl: string) =>
+      request(app)
+        .post("/trpc/url.create")
+        .set("Authorization", `Bearer ${key}`)
+        .send({ originalUrl });
+
+    it("stores only the key hash and enforces the unique email index", async () => {
+      const { user, apiKey } = await createUser("ada@example.com");
+
+      const stored = await ApiKey.findOne({ userId: user.id }).lean();
+      expect(stored?.keyHash).toMatch(/^[0-9a-f]{64}$/);
+      expect(JSON.stringify(stored)).not.toContain(apiKey.apiKey.slice(17));
+
+      const duplicate = await request(app)
+        .post("/trpc/admin.createUser")
+        .set("Authorization", `Bearer ${ADMIN_TOKEN}`)
+        .send({ email: "Ada@Example.com" });
+      expect(duplicate.status).toBe(409);
+    });
+
+    it("records the owner and hides links from other users", async () => {
+      const ada = await createUser("ada@example.com");
+      const bob = await createUser("bob@example.com");
+      const { shortUrl } = (await createAs(ada.apiKey.apiKey, "https://ada.example")).body.result
+        .data;
+
+      const doc = await Url.findOne({ shortUrl }).lean();
+      expect(doc?.ownerId?.toString()).toBe(ada.user.id);
+
+      const list = (key: string) =>
+        request(app).get("/trpc/links.list?input=%7B%7D").set("Authorization", `Bearer ${key}`);
+      expect((await list(ada.apiKey.apiKey)).body.result.data.items).toHaveLength(1);
+      expect((await list(bob.apiKey.apiKey)).body.result.data.items).toHaveLength(0);
+      const del = await request(app)
+        .post("/trpc/links.delete")
+        .set("Authorization", `Bearer ${bob.apiKey.apiKey}`)
+        .send({ shortUrl });
+      expect(del.status).toBe(404);
+    });
+
+    it("keeps the daily quota in a Redis key that expires", async () => {
+      const { user, apiKey } = await createUser("ada@example.com");
+      for (const n of [1, 2, 3]) {
+        expect((await createAs(apiKey.apiKey, `https://example.com/${n}`)).status).toBe(200);
+      }
+      expect((await createAs(apiKey.apiKey, "https://example.com/4")).status).toBe(429);
+
+      const key = `quota:links:${user.id}:${new Date().toISOString().slice(0, 10)}`;
+      expect(await redisClient.get(key)).toBe("3");
+      const ttl = await redisClient.ttl(key);
+      expect(ttl).toBeGreaterThan(24 * 60 * 60);
+      expect(ttl).toBeLessThanOrEqual(2 * 24 * 60 * 60);
     });
   });
 
