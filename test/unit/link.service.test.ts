@@ -102,7 +102,7 @@ describe("LinkService", () => {
   describe("get", () => {
     it("returns the link's details", async () => {
       const code = await create("https://example.com/a", "details");
-      await ctx.service.recordClick(code);
+      await ctx.store.incrementClicks(code);
 
       await expect(ctx.links.get(ADMIN, code)).resolves.toMatchObject({
         shortUrl: "details",

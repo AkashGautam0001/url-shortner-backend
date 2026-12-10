@@ -6,6 +6,7 @@ import { connectDB, disconnectDB, pingDB } from "./config/db.config.js";
 import {
   acquireLock,
   closeRedis,
+  createBlockingRedisConnection,
   createRedisRateLimitStore,
   initRedis,
   pingRedis,
@@ -18,6 +19,11 @@ import { UrlRepository } from "./repositories/url.repository.js";
 import { AccountRepository } from "./repositories/account.repository.js";
 import { RedisDailyQuota } from "./repositories/quota.repository.js";
 import { AccountService } from "./services/account.service.js";
+import { AnalyticsService, ClickTracker } from "./services/analytics.service.js";
+import { RedisClickStream } from "./repositories/click-stream.repository.js";
+import { ClickRepository } from "./repositories/click.repository.js";
+import { createClickWorker } from "./jobs/click-worker.js";
+import { hostname } from "node:os";
 import { CacheRepository } from "./repositories/cache.repository.js";
 import { RedisIdCounter } from "./repositories/counter.repository.js";
 import { ShortCodeCodec } from "./shortcode/code-permutation.js";
@@ -76,6 +82,36 @@ async function main(): Promise<void> {
     quota: new RedisDailyQuota(),
   });
   const accounts = new AccountService(new AccountRepository());
+
+  // Analytics: redirects append to a Redis Stream; workers move events to MongoDB.
+  const clickRepository = new ClickRepository();
+  const reader = serverConfig.CLICK_WORKER_ENABLED
+    ? await createBlockingRedisConnection()
+    : undefined;
+  const clickStream = new RedisClickStream({
+    maxLength: serverConfig.CLICK_STREAM_MAX_LENGTH,
+    consumer: `${hostname()}-${process.pid}`,
+    reader,
+  });
+  const clicks = new ClickTracker(clickStream, urlRepository, serverConfig.IP_HASH_SECRET);
+  const analytics = new AnalyticsService(urlRepository, clickRepository);
+  if (reader) {
+    await clickStream.ensureGroup();
+    const worker = createClickWorker({
+      source: clickStream,
+      sink: clickRepository,
+      batchSize: serverConfig.CLICK_BATCH_SIZE,
+    });
+    worker.start();
+    // Stops after the current batch (a blocked read returns within 2 s), then frees its connection.
+    resources.unshift({
+      name: "Click worker",
+      close: async () => {
+        await worker.stop();
+        await reader.close();
+      },
+    });
+  }
   // If Redis lost the counter, move it past every stored id before serving.
   const maxSeq = await urlService.recoverIdCounter();
   logger.info("Short code counter checked", { maxSeq });
@@ -99,6 +135,9 @@ async function main(): Promise<void> {
     links,
     moderation,
     accounts,
+    analytics,
+    clicks,
+    geoCountryHeader: serverConfig.GEO_COUNTRY_HEADER,
     adminToken: serverConfig.ADMIN_API_TOKEN,
     anonymousLinks: serverConfig.ANONYMOUS_LINKS,
     dailyLinkQuota: serverConfig.DAILY_LINK_QUOTA,

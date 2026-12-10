@@ -17,7 +17,8 @@ export interface Actor {
 }
 
 /** Owner filter for store queries: undefined = any owner (admins). */
-const ownerFilter = (actor: Actor) => (actor.isAdmin ? undefined : (actor.userId ?? "none"));
+/** The owner restriction for a query: none for admins. */
+export const ownerFilter = (actor: Actor) => (actor.isAdmin ? undefined : (actor.userId ?? "none"));
 
 export interface LinkListQuery {
   limit: number;

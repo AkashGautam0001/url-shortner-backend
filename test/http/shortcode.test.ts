@@ -22,6 +22,8 @@ describe("Short codes and aliases over HTTP", () => {
       urlService: ctx.service,
       links: ctx.links,
       accounts: ctx.accounts,
+      analytics: ctx.analytics,
+      clicks: ctx.clicks,
       moderation: ctx.moderation,
       health: healthyDeps(),
       security: testSecurity(),

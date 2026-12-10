@@ -36,6 +36,10 @@ describe("parseEnv", () => {
       RATE_LIMIT_USER_API_PER_MINUTE: 600,
       DAILY_LINK_QUOTA: 1000,
       ANONYMOUS_LINKS: true,
+      CLICK_WORKER_ENABLED: true,
+      CLICK_BATCH_SIZE: 500,
+      CLICK_STREAM_MAX_LENGTH: 1_000_000,
+      GEO_COUNTRY_HEADER: undefined,
       SAFE_BROWSING_API_KEY: undefined,
       ADMIN_API_TOKEN: undefined,
       IP_HASH_SECRET: "development-only-ip-hash-secret",
@@ -68,6 +72,13 @@ describe("parseEnv", () => {
     expect(parseEnv({ ANONYMOUS_LINKS: "true" }).ANONYMOUS_LINKS).toBe(true);
     // "0"/"no" are rejected rather than guessed, so a typo can't silently open the API.
     expect(() => parseEnv({ ANONYMOUS_LINKS: "no" })).toThrow(/ANONYMOUS_LINKS/);
+  });
+
+  it("lowercases GEO_COUNTRY_HEADER and rejects non-header values", () => {
+    expect(parseEnv({ GEO_COUNTRY_HEADER: "CF-IPCountry" }).GEO_COUNTRY_HEADER).toBe(
+      "cf-ipcountry",
+    );
+    expect(() => parseEnv({ GEO_COUNTRY_HEADER: "x: y" })).toThrow(/GEO_COUNTRY_HEADER/);
   });
 
   it("treats empty strings as unset", () => {

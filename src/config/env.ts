@@ -105,6 +105,26 @@ const envSchema = z.object({
     .default("true")
     .transform((value) => value === "true"),
 
+  /** Run the click worker in this process ("false" = only a separate worker deployment does). */
+  CLICK_WORKER_ENABLED: z
+    .enum(["true", "false"])
+    .default("true")
+    .transform((value) => value === "true"),
+  /** Click events read and written per batch. */
+  CLICK_BATCH_SIZE: z.coerce.number().int().min(1).max(10_000).default(500),
+  /** Cap on unprocessed click events kept in Redis; past it the oldest are dropped. */
+  CLICK_STREAM_MAX_LENGTH: z.coerce.number().int().min(1_000).max(100_000_000).default(1_000_000),
+  /**
+   * Header with the visitor's ISO country code, set by your CDN or proxy
+   * (e.g. "cf-ipcountry" on Cloudflare). Unset = no country stats. Only set
+   * it if the proxy overwrites the header, or clients can fake it.
+   */
+  GEO_COUNTRY_HEADER: z
+    .string()
+    .regex(/^[A-Za-z0-9-]+$/, "Must be a header name")
+    .transform((value) => value.toLowerCase())
+    .optional(),
+
   /** Google Safe Browsing API key. Unset = reputation checks and re-scans are skipped. */
   SAFE_BROWSING_API_KEY: z.string().min(10).optional(),
   /**

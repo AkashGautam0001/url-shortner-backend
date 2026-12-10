@@ -10,6 +10,8 @@ const buildApp = (health: Partial<HealthDependencies> = {}) => {
     urlService: ctx.service,
     links: ctx.links,
     accounts: ctx.accounts,
+    analytics: ctx.analytics,
+    clicks: ctx.clicks,
     moderation: ctx.moderation,
     health: { ...healthyDeps(), ...health },
     security: testSecurity(),

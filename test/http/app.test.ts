@@ -8,6 +8,7 @@ import {
   TEST_BASE_URL,
   testCodec,
   testSecurity,
+  BROWSER_UA,
 } from "../fakes/in-memory.js";
 
 /**
@@ -34,6 +35,8 @@ describe("HTTP API", () => {
       urlService: ctx.service,
       links: ctx.links,
       accounts: ctx.accounts,
+      analytics: ctx.analytics,
+      clicks: ctx.clicks,
       moderation: ctx.moderation,
       health: healthyDeps(),
       security: testSecurity(),
@@ -87,21 +90,28 @@ describe("HTTP API", () => {
     it("counts exactly one click per redirect (regression: used to count 2)", async () => {
       const { shortUrl } = await createLink();
 
-      await request(app).get(`/${shortUrl}`);
-      await request(app).get(`/${shortUrl}`);
-      await request(app).get(`/${shortUrl}`);
+      for (let i = 0; i < 3; i++) {
+        await request(app).get(`/${shortUrl}`).set("User-Agent", BROWSER_UA);
+      }
 
-      // The click write is fire-and-forget, so wait for it to settle.
-      await vi.waitFor(() => expect(ctx.store.clicksOf(shortUrl)).toBe(3));
+      // Recording is fire-and-forget and the worker runs in the background:
+      // run it until the events have arrived.
+      await vi.waitFor(async () => {
+        await ctx.flushClicks();
+        expect(ctx.store.clicksOf(shortUrl)).toBe(3);
+      });
     });
 
     it("counts clicks on the cache-miss path too", async () => {
       const { shortUrl } = await createLink();
       ctx.cache.mappings.clear();
 
-      await request(app).get(`/${shortUrl}`).expect(302);
+      await request(app).get(`/${shortUrl}`).set("User-Agent", BROWSER_UA).expect(302);
 
-      await vi.waitFor(() => expect(ctx.store.clicksOf(shortUrl)).toBe(1));
+      await vi.waitFor(async () => {
+        await ctx.flushClicks();
+        expect(ctx.store.clicksOf(shortUrl)).toBe(1);
+      });
     });
 
     it("returns 404 JSON for an unknown code (regression: used to be 500)", async () => {
@@ -130,6 +140,7 @@ describe("HTTP API", () => {
 
     it("still redirects when recording the click fails", async () => {
       const { shortUrl } = await createLink();
+      ctx.clickStream.failing = true;
       vi.spyOn(ctx.store, "incrementClicks").mockRejectedValue(new Error("db down"));
 
       const res = await request(app).get(`/${shortUrl}`);

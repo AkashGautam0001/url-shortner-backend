@@ -20,6 +20,7 @@ import type { UrlService } from "./services/url.service.js";
 import type { ModerationService } from "./services/moderation.service.js";
 import type { LinkService } from "./services/link.service.js";
 import type { AccountService } from "./services/account.service.js";
+import type { AnalyticsService, ClickTracker } from "./services/analytics.service.js";
 import { createContext } from "./routers/trpc/context.js";
 import { createAuthMiddleware } from "./middlewares/auth.middleware.js";
 import { NotFoundError } from "./utils/errors/app.error.js";
@@ -41,6 +42,11 @@ export interface AppDependencies {
   links: LinkService;
   moderation: ModerationService;
   accounts: AccountService;
+  analytics: AnalyticsService;
+  /** Records redirects for analytics. */
+  clicks: ClickTracker;
+  /** Request header carrying the visitor's country, set by a trusted CDN (GEO_COUNTRY_HEADER). */
+  geoCountryHeader?: string;
   /** Bootstrap admin bearer token; when unset only admin-role users can call admin.*. */
   adminToken?: string;
   /** Whether url.create works without an API key (default true). */
@@ -66,6 +72,9 @@ export function createApp({
   links,
   moderation,
   accounts,
+  analytics,
+  clicks,
+  geoCountryHeader,
   adminToken,
   anonymousLinks = true,
   dailyLinkQuota = 1000,
@@ -101,6 +110,7 @@ export function createApp({
         links,
         moderation,
         accounts,
+        analytics,
         anonymousLinks,
         dailyLinkQuota,
       }),
@@ -116,7 +126,11 @@ export function createApp({
 
   // --- Redirects ---
   // Must stay LAST among routes: it matches any single-segment path.
-  app.get("/:shortUrl", limiters.redirect, createRedirectHandler(urlService));
+  app.get(
+    "/:shortUrl",
+    limiters.redirect,
+    createRedirectHandler(urlService, clicks, { countryHeader: geoCountryHeader }),
+  );
 
   // Anything else (e.g. POST /abc, GET /a/b) gets a JSON 404, not Express' HTML page.
   app.use(() => {

@@ -35,6 +35,8 @@ describe("Link lifecycle over HTTP", () => {
       urlService: ctx.service,
       links: ctx.links,
       accounts: ctx.accounts,
+      analytics: ctx.analytics,
+      clicks: ctx.clicks,
       moderation: ctx.moderation,
       adminToken: ADMIN_TOKEN,
       health: healthyDeps(),

@@ -1,12 +1,18 @@
 import { authedProcedure } from "../routers/trpc/context.js";
 import type { LinkService } from "../services/link.service.js";
-import { linkRefSchema, listLinksSchema, updateLinkSchema } from "../validators/url.validator.js";
+import type { AnalyticsService } from "../services/analytics.service.js";
+import {
+  linkRefSchema,
+  linkStatsSchema,
+  listLinksSchema,
+  updateLinkSchema,
+} from "../validators/url.validator.js";
 
 /**
  * Link management with an API key. Users see and change only their own
  * links; admins (role or admin token) see all.
  */
-export const createLinksController = (links: LinkService) => ({
+export const createLinksController = (links: LinkService, analytics: AnalyticsService) => ({
   get: authedProcedure("links:read")
     .input(linkRefSchema)
     .query(({ input, ctx }) => links.get(ctx.actor, input.shortUrl)),
@@ -21,6 +27,13 @@ export const createLinksController = (links: LinkService) => ({
     .input(updateLinkSchema)
     .mutation(({ input: { shortUrl, ...changes }, ctx }) =>
       links.update(ctx.actor, shortUrl, changes),
+    ),
+
+  /** Click analytics: human clicks, unique visitors, daily series and top breakdowns. */
+  stats: authedProcedure("links:read")
+    .input(linkStatsSchema)
+    .query(({ input: { shortUrl, from, to }, ctx }) =>
+      analytics.stats(ctx.actor, shortUrl, { from, to }),
     ),
 
   /** Soft delete: the link answers 404 and its code is never reused. */

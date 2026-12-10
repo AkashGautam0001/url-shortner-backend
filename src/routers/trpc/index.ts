@@ -4,6 +4,7 @@ import { createAdminController } from "../../controllers/admin.controller.js";
 import { createLinksController } from "../../controllers/links.controller.js";
 import { createAccountController } from "../../controllers/account.controller.js";
 import type { AccountService } from "../../services/account.service.js";
+import type { AnalyticsService } from "../../services/analytics.service.js";
 import type { LinkService } from "../../services/link.service.js";
 import type { UrlService } from "../../services/url.service.js";
 import type { ModerationService } from "../../services/moderation.service.js";
@@ -13,6 +14,7 @@ export interface TrpcDependencies {
   links: LinkService;
   moderation: ModerationService;
   accounts: AccountService;
+  analytics: AnalyticsService;
   /** Whether url.create works without an API key. */
   anonymousLinks: boolean;
   /** Default per-user daily link quota. */
@@ -27,7 +29,7 @@ export const createTrpcRouter = (deps: TrpcDependencies) =>
         dailyLinkQuota: deps.dailyLinkQuota,
       }),
     ),
-    links: router(createLinksController(deps.links)),
+    links: router(createLinksController(deps.links, deps.analytics)),
     account: router(createAccountController(deps.accounts, deps.urlService, deps.dailyLinkQuota)),
     admin: router(createAdminController(deps.moderation, deps.accounts)),
   });

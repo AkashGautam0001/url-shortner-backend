@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import request from "supertest";
 import type { Express } from "express";
 import { createApp } from "../../src/app.js";
@@ -7,6 +7,7 @@ import {
   FakeThreatChecker,
   healthyDeps,
   testSecurity,
+  BROWSER_UA,
 } from "../fakes/in-memory.js";
 
 const ADMIN_TOKEN = "test-admin-token-0123456789abcdef0123";
@@ -24,6 +25,8 @@ describe("Trust and safety over HTTP", () => {
       urlService: ctx.service,
       links: ctx.links,
       accounts: ctx.accounts,
+      analytics: ctx.analytics,
+      clicks: ctx.clicks,
       moderation: ctx.moderation,
       adminToken: ADMIN_TOKEN,
       health: healthyDeps(),
@@ -99,11 +102,14 @@ describe("Trust and safety over HTTP", () => {
     it("redirects a flagged link after the user confirms, counting the click", async () => {
       const { shortUrl } = (await create("https://invoice.zip/pay")).body.result.data;
 
-      const res = await request(app).get(`/${shortUrl}?confirm=1`);
+      const res = await request(app).get(`/${shortUrl}?confirm=1`).set("User-Agent", BROWSER_UA);
 
       expect(res.status).toBe(302);
       expect(res.headers.location).toBe("https://invoice.zip/pay");
-      await expect.poll(() => ctx.store.clicksOf(shortUrl)).toBe(1);
+      await vi.waitFor(async () => {
+        await ctx.flushClicks();
+        expect(ctx.store.clicksOf(shortUrl)).toBe(1);
+      });
     });
 
     it("returns 410 for blocked links without revealing the destination, even with confirm=1", async () => {
@@ -200,6 +206,8 @@ describe("Trust and safety over HTTP", () => {
         urlService: ctx.service,
         links: ctx.links,
         accounts: ctx.accounts,
+        analytics: ctx.analytics,
+        clicks: ctx.clicks,
         moderation: ctx.moderation,
         health: healthyDeps(),
         security: testSecurity(),

@@ -36,6 +36,21 @@ import {
 } from "../../src/services/account.service.js";
 import type { UserRole, UserStatus } from "../../src/models/account.model.js";
 import type { DailyQuota } from "../../src/services/url.service.js";
+import {
+  AnalyticsService,
+  ClickTracker,
+  type ClickAggregate,
+  type ClickRecorder,
+  type ClickSink,
+  type ClickStatsStore,
+  type StatsBucket,
+} from "../../src/services/analytics.service.js";
+import { encodeClick, type ClickEvent, type StoredClick } from "../../src/analytics/click-event.js";
+import {
+  createClickWorker,
+  type ClickSource,
+  type StreamEntry,
+} from "../../src/jobs/click-worker.js";
 import type {
   NewUrl,
   ResolvedUrl,
@@ -441,6 +456,89 @@ export class InMemoryDailyQuota implements DailyQuota {
   }
 }
 
+/**
+ * Stream + consumer group in memory: entries move from `entries` to `pending`
+ * when read, and disappear when acknowledged. `failing` simulates Redis down.
+ */
+export class InMemoryClickStream implements ClickRecorder, ClickSource {
+  readonly entries: StreamEntry[] = [];
+  readonly pending = new Map<string, StreamEntry>();
+  failing = false;
+  private seq = 0;
+
+  async record(event: ClickEvent): Promise<void> {
+    if (this.failing) throw new Error("stream unavailable");
+    this.seq += 1;
+    this.entries.push({ id: `${event.at.getTime()}-${this.seq}`, fields: encodeClick(event) });
+  }
+
+  async read(count: number): Promise<StreamEntry[]> {
+    const batch = this.entries.splice(0, count);
+    for (const entry of batch) this.pending.set(entry.id, entry);
+    return batch;
+  }
+
+  /** Everything pending counts as stale here; tests call it to simulate a takeover. */
+  async claimStale(_minIdleMs: number, count: number): Promise<StreamEntry[]> {
+    return [...this.pending.values()].slice(0, count);
+  }
+
+  async ack(ids: string[]): Promise<void> {
+    for (const id of ids) this.pending.delete(id);
+  }
+}
+
+const top = (events: StoredClick[], key: (event: StoredClick) => string): StatsBucket[] => {
+  const counts = new Map<string, number>();
+  for (const event of events) counts.set(key(event), (counts.get(key(event)) ?? 0) + 1);
+  return [...counts]
+    .map(([value, clicks]) => ({ value, clicks }))
+    .sort((a, b) => b.clicks - a.clicks || a.value.localeCompare(b.value))
+    .slice(0, 10);
+};
+
+/** Same idempotency and aggregation rules as ClickRepository. */
+export class InMemoryClickSink implements ClickSink, ClickStatsStore {
+  readonly events = new Map<string, StoredClick>();
+
+  constructor(private readonly links: InMemoryUrlStore) {}
+
+  async store(events: StoredClick[]): Promise<number> {
+    let inserted = 0;
+    for (const event of events) {
+      if (this.events.has(event.id)) continue;
+      this.events.set(event.id, event);
+      inserted += 1;
+      if (!event.bot) await this.links.incrementClicks(event.shortUrl);
+    }
+    return inserted;
+  }
+
+  async aggregate(shortUrl: string, from: Date, to: Date): Promise<ClickAggregate> {
+    const inRange = [...this.events.values()].filter(
+      (event) => event.shortUrl === shortUrl && event.at >= from && event.at < to,
+    );
+    const human = inRange.filter((event) => !event.bot);
+    return {
+      clicks: human.length,
+      bots: inRange.length - human.length,
+      visitors: new Set(human.map((event) => event.visitor)).size,
+      byDay: top(human, (event) => event.at.toISOString().slice(0, 10))
+        .map(({ value, clicks }) => ({ date: value, clicks }))
+        .sort((a, b) => a.date.localeCompare(b.date)),
+      referrers: top(human, (event) => event.referrer ?? "direct"),
+      countries: top(human, (event) => event.country ?? "unknown"),
+      devices: top(human, (event) => event.device),
+      browsers: top(human, (event) => event.browser),
+      os: top(human, (event) => event.os),
+    };
+  }
+}
+
+/** A real desktop Chrome user agent: requests without one are classified as bots. */
+export const BROWSER_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
 export const TEST_BASE_URL = "https://sho.rt";
 export const TEST_IP_HASH_SECRET = "test-ip-hash-secret-0123456789";
 export const TEST_SHORT_CODE_SECRET = "test-short-code-secret-0123456789abcdef";
@@ -479,6 +577,15 @@ export function createInMemoryService(
     ipHashSecret: TEST_IP_HASH_SECRET,
   });
   const links = new LinkService(store, cache, safety, TEST_BASE_URL);
+  const clickStream = new InMemoryClickStream();
+  const clickSink = new InMemoryClickSink(store);
+  const clicks = new ClickTracker(clickStream, store, TEST_IP_HASH_SECRET);
+  const analytics = new AnalyticsService(store, clickSink);
+  const clickWorker = createClickWorker({ source: clickStream, sink: clickSink, batchSize: 100 });
+  /** Runs the click worker until the stream is empty (what the background loop does). */
+  const flushClicks = async () => {
+    while ((await clickWorker.processBatch()) > 0);
+  };
   return {
     store,
     cache,
@@ -492,6 +599,12 @@ export function createInMemoryService(
     quota,
     accountStore,
     accounts,
+    clickStream,
+    clickSink,
+    clicks,
+    analytics,
+    clickWorker,
+    flushClicks,
   };
 }
 

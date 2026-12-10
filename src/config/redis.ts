@@ -51,6 +51,20 @@ export async function closeRedis(): Promise<void> {
   logger.info("Disconnected from Redis");
 }
 
+/**
+ * A second connection for commands that block (XREADGROUP BLOCK). A blocked
+ * command holds its connection until it returns, which would stall every
+ * other Redis call on the shared client.
+ */
+export async function createBlockingRedisConnection(): Promise<typeof redisClient> {
+  const connection = redisClient.duplicate();
+  connection.on("error", (error: Error) =>
+    logger.error("Redis (blocking connection) error", { message: error.message }),
+  );
+  await connection.connect();
+  return connection;
+}
+
 /** Readiness probe. Fails immediately while disconnected (offline queue is disabled). */
 export async function pingRedis(): Promise<void> {
   await redisClient.ping();

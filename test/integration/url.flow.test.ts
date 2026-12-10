@@ -13,6 +13,16 @@ import {
 import { Url } from "../../src/models/url.model.js";
 import { AccountRepository } from "../../src/repositories/account.repository.js";
 import { RedisDailyQuota } from "../../src/repositories/quota.repository.js";
+import {
+  CLICK_GROUP,
+  CLICK_STREAM_KEY,
+  RedisClickStream,
+} from "../../src/repositories/click-stream.repository.js";
+import { ClickRepository } from "../../src/repositories/click.repository.js";
+import { Click } from "../../src/models/click.model.js";
+import { AnalyticsService, ClickTracker } from "../../src/services/analytics.service.js";
+import { createClickWorker } from "../../src/jobs/click-worker.js";
+import { decodeClick } from "../../src/analytics/click-event.js";
 import { ApiKey, User } from "../../src/models/account.model.js";
 import { AccountService } from "../../src/services/account.service.js";
 import { AbuseReport, BlockedDomain } from "../../src/models/moderation.model.js";
@@ -47,6 +57,21 @@ const buildService = (idBlockSize = 1) =>
     quota: new RedisDailyQuota(),
   });
 
+const BROWSER_UA =
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1";
+
+const clickStream = new RedisClickStream({ maxLength: 10_000, consumer: "integration" });
+const clickRepository = new ClickRepository();
+const clickWorker = createClickWorker({
+  source: clickStream,
+  sink: clickRepository,
+  batchSize: 100,
+});
+/** What the background worker does: move everything in the stream into MongoDB. */
+const flushClicks = async () => {
+  while ((await clickWorker.processBatch()) > 0);
+};
+
 const buildApp = (
   rateLimits: SecurityOptions["rateLimits"],
   { trustProxy = 0, idBlockSize = 1 } = {},
@@ -61,6 +86,9 @@ const buildApp = (
       new UrlSafetyService(moderationRepository, null),
     ),
     accounts: new AccountService(new AccountRepository()),
+    analytics: new AnalyticsService(new UrlRepository(), clickRepository),
+    clicks: new ClickTracker(clickStream, new UrlRepository(), "integration-ip-hash-secret"),
+    geoCountryHeader: "cf-ipcountry",
     moderation: new ModerationService(moderationRepository, cache, null, {
       reportsToFlag: 2,
       ipHashSecret: "integration-ip-hash-secret",
@@ -100,6 +128,7 @@ describe("URL flow (MongoDB + Redis)", () => {
       BlockedDomain.syncIndexes(),
       AbuseReport.syncIndexes(),
       User.syncIndexes(),
+      Click.syncIndexes(),
       ApiKey.syncIndexes(),
     ]);
     app = buildApp({ createPerMinute: 1_000, apiPerMinute: 1_000, redirectPerMinute: 1_000 });
@@ -116,6 +145,7 @@ describe("URL flow (MongoDB + Redis)", () => {
       BlockedDomain.deleteMany({}),
       AbuseReport.deleteMany({}),
       User.deleteMany({}),
+      Click.deleteMany({}),
       ApiKey.deleteMany({}),
     ]);
     await redisClient.flushDb();
@@ -355,13 +385,16 @@ describe("URL flow (MongoDB + Redis)", () => {
   it("stores exactly one click per redirect and none per lookup", async () => {
     const { shortUrl } = await createLink();
 
-    await request(app).get(`/${shortUrl}`).expect(302);
-    await request(app).get(`/${shortUrl}`).expect(302);
+    await request(app).get(`/${shortUrl}`).set("User-Agent", BROWSER_UA).expect(302);
+    await request(app).get(`/${shortUrl}`).set("User-Agent", BROWSER_UA).expect(302);
     await request(app)
       .get(`/trpc/url.getOriginalUrl?input=${encodeURIComponent(JSON.stringify({ shortUrl }))}`)
       .expect(200);
 
-    await vi.waitFor(async () => expect(await clicksOf(shortUrl)).toBe(2));
+    await vi.waitFor(async () => {
+      await flushClicks();
+      expect(await clicksOf(shortUrl)).toBe(2);
+    });
   });
 
   it("returns 404 for an unknown code", async () => {
@@ -388,9 +421,11 @@ describe("URL flow (MongoDB + Redis)", () => {
       redisClient.destroy();
 
       try {
-        const redirect = await request(app).get(`/${shortUrl}`);
+        const redirect = await request(app).get(`/${shortUrl}`).set("User-Agent", BROWSER_UA);
         expect(redirect.status).toBe(302);
         expect(redirect.headers.location).toBe("https://example.com/landing");
+        // The click stream is down too: the click is counted in MongoDB directly.
+        await vi.waitFor(async () => expect(await clicksOf(shortUrl)).toBe(1));
 
         const create = await request(app)
           .post("/trpc/url.create")
@@ -555,6 +590,89 @@ describe("URL flow (MongoDB + Redis)", () => {
       const ttl = await redisClient.ttl(key);
       expect(ttl).toBeGreaterThan(24 * 60 * 60);
       expect(ttl).toBeLessThanOrEqual(2 * 24 * 60 * 60);
+    });
+  });
+
+  describe("click analytics (Redis Stream -> MongoDB)", () => {
+    const visit = (shortUrl: string, headers: Record<string, string>) =>
+      request(app).get(`/${shortUrl}`).set(headers).expect(302);
+
+    it("moves events through the stream into stats, filtering bots", async () => {
+      const { shortUrl } = await createLink();
+      await visit(shortUrl, {
+        "User-Agent": BROWSER_UA,
+        Referer: "https://www.news.example/post/1",
+        "CF-IPCountry": "de",
+      });
+      await visit(shortUrl, { "User-Agent": BROWSER_UA, "CF-IPCountry": "DE" });
+      await visit(shortUrl, {
+        "User-Agent": "Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)",
+      });
+
+      await vi.waitFor(async () => {
+        await flushClicks();
+        expect(await Click.countDocuments({ shortUrl })).toBe(3);
+      });
+      // Processed entries are acknowledged and deleted from the stream.
+      expect(await redisClient.xLen(CLICK_STREAM_KEY)).toBe(0);
+
+      const res = await request(app)
+        .get(`/trpc/links.stats?input=${encodeURIComponent(JSON.stringify({ shortUrl }))}`)
+        .set("Authorization", `Bearer ${ADMIN_TOKEN}`);
+      expect(res.status).toBe(200);
+      const stats = res.body.result.data;
+      expect(stats).toMatchObject({
+        totalClicks: 2,
+        clicks: 2,
+        uniqueVisitors: 1,
+        botClicks: 1,
+        referrers: [
+          { value: "direct", clicks: 1 },
+          { value: "news.example", clicks: 1 },
+        ],
+        countries: [{ value: "DE", clicks: 2 }],
+        devices: [{ value: "mobile", clicks: 2 }],
+        browsers: [{ value: "Safari", clicks: 2 }],
+        os: [{ value: "iOS", clicks: 2 }],
+      });
+      expect(stats.timeseries).toHaveLength(31);
+      expect(stats.timeseries.at(-1)).toEqual({
+        date: new Date().toISOString().slice(0, 10),
+        clicks: 2,
+      });
+    });
+
+    it("stores a redelivered batch only once (crash before acknowledging)", async () => {
+      const { shortUrl } = await createLink();
+      await visit(shortUrl, { "User-Agent": BROWSER_UA });
+      await vi.waitFor(async () => expect(await redisClient.xLen(CLICK_STREAM_KEY)).toBe(1));
+
+      // Read and store, but "crash" before XACK: the entry stays pending.
+      const entries = await clickStream.read(10);
+      await clickRepository.store(entries.map((entry) => decodeClick(entry.id, entry.fields)!));
+
+      // Another worker takes the stale entry over and processes it again.
+      const reclaimed = await clickStream.claimStale(0, 10);
+      expect(reclaimed.map((entry) => entry.id)).toEqual(entries.map((entry) => entry.id));
+      await clickRepository.store(reclaimed.map((entry) => decodeClick(entry.id, entry.fields)!));
+      await clickStream.ack(reclaimed.map((entry) => entry.id));
+
+      expect(await Click.countDocuments({ shortUrl })).toBe(1);
+      expect(await clicksOf(shortUrl)).toBe(1);
+      const pending = await redisClient.xPending(CLICK_STREAM_KEY, CLICK_GROUP);
+      expect(pending.pending).toBe(0);
+    });
+
+    it("has the stats and retention indexes", async () => {
+      const indexes = await Click.collection.indexes();
+      expect(indexes.map((index) => index.key)).toEqual(
+        expect.arrayContaining([{ shortUrl: 1, ts: 1 }, { ts: 1 }]),
+      );
+      expect(
+        indexes.find((index) => "ts" in index.key && !("shortUrl" in index.key)),
+      ).toMatchObject({
+        expireAfterSeconds: 400 * 24 * 60 * 60,
+      });
     });
   });
 

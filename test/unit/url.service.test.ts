@@ -83,17 +83,6 @@ describe("UrlService", () => {
       expect(ctx.store.clicksOf(shortUrl)).toBe(0);
     });
   });
-
-  describe("recordClick", () => {
-    it("increments exactly once per call", async () => {
-      const { shortUrl } = await ctx.service.createShortUrl("https://example.com");
-
-      await ctx.service.recordClick(shortUrl);
-      await ctx.service.recordClick(shortUrl);
-
-      expect(ctx.store.clicksOf(shortUrl)).toBe(2);
-    });
-  });
 });
 
 describe("UrlService resilience", () => {

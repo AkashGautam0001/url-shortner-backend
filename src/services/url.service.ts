@@ -230,11 +230,6 @@ export class UrlService {
     return link;
   }
 
-  /** Counts exactly one click for a redirect. */
-  async recordClick(shortUrl: string): Promise<void> {
-    await this.urlStore.incrementClicks(shortUrl);
-  }
-
   private async resolve(shortUrl: string): Promise<ResolvedUrl> {
     const cached = await this.readCache(shortUrl);
     if (cached === CACHED_NOT_FOUND) throw new NotFoundError("Short URL not found");

@@ -1,6 +1,7 @@
 import type { NextFunction, Request, Response } from "express";
 import { publicProcedure } from "../routers/trpc/context.js";
 import type { UrlService } from "../services/url.service.js";
+import type { ClickTracker } from "../services/analytics.service.js";
 import type { ModerationService } from "../services/moderation.service.js";
 import { ForbiddenError, NotFoundError, UnauthorizedError } from "../utils/errors/app.error.js";
 import logger from "../config/logger.config.js";
@@ -77,8 +78,22 @@ export const createUrlController = (
  * 302 (not 301) so browsers don't cache the redirect, which keeps click
  * counts accurate and lets us disable a link later.
  */
+/**
+ * Requests that are not a person following the link: browser prefetch and
+ * prerender (Chrome's Speculation Rules, Safari's top-hit preloading) and HEAD
+ * checks. They still get the redirect, but no click is recorded.
+ */
+const isPrefetch = (req: Request) =>
+  req.method === "HEAD" ||
+  /prefetch|prerender/i.test(req.get("sec-purpose") ?? req.get("purpose") ?? "");
+
+export interface RedirectOptions {
+  /** Header with the visitor's country set by the CDN/proxy (e.g. "cf-ipcountry"). */
+  countryHeader?: string;
+}
+
 export const createRedirectHandler =
-  (urlService: UrlService) =>
+  (urlService: UrlService, clicks: ClickTracker, options: RedirectOptions = {}) =>
   async (req: Request<{ shortUrl: string }>, res: Response, _next: NextFunction) => {
     const { shortUrl } = req.params;
 
@@ -108,14 +123,24 @@ export const createRedirectHandler =
       return;
     }
 
-    // Count exactly one click, without making the user wait for the write.
-    // A failed count is logged, not surfaced: the redirect matters more.
-    urlService.recordClick(shortUrl).catch((error: unknown) => {
-      logger.error("Failed to record click", {
-        shortUrl,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    });
+    // Record the click without making the visitor wait. Bots are recorded
+    // (flagged) but not counted. A failure is logged: the redirect matters more.
+    if (!isPrefetch(req)) {
+      clicks
+        .track({
+          shortUrl,
+          userAgent: req.get("user-agent"),
+          referer: req.get("referer"),
+          ip: req.ip,
+          country: options.countryHeader ? req.get(options.countryHeader) : undefined,
+        })
+        .catch((error: unknown) => {
+          logger.error("Failed to record click", {
+            shortUrl,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+    }
 
     res.redirect(302, link.originalUrl);
   };

@@ -126,6 +126,23 @@ export const resolveReportsSchema = z.object({ shortUrl: shortCodeSchema });
 
 export const linkRefSchema = z.object({ shortUrl: shortCodeSchema });
 
+const MAX_STATS_RANGE_MS = 366 * 24 * 60 * 60 * 1000;
+const statsDate = z.iso
+  .datetime({ offset: true, message: "Must be an ISO 8601 date-time with a timezone" })
+  .transform((value) => new Date(value));
+
+/** A [from, to) window of at most 366 days; both ends default (last 30 days). */
+export const linkStatsSchema = z
+  .object({ shortUrl: shortCodeSchema, from: statsDate.optional(), to: statsDate.optional() })
+  .refine(({ from, to }) => !from || !to || from < to, {
+    message: "'from' must be before 'to'",
+    path: ["from"],
+  })
+  .refine(
+    ({ from, to }) => !from || (to ?? new Date()).getTime() - from.getTime() <= MAX_STATS_RANGE_MS,
+    { message: "The range can be at most 366 days", path: ["from"] },
+  );
+
 export const updateLinkSchema = z
   .object({
     shortUrl: shortCodeSchema,
