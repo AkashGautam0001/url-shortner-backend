@@ -5,6 +5,8 @@ import type { IdAllocator } from "../shortcode/id-allocator.js";
 import {
   AliasTakenError,
   LinkBlockedError,
+  LinkDisabledError,
+  LinkExpiredError,
   NotFoundError,
   ServiceUnavailableError,
   UnsafeUrlError,
@@ -29,9 +31,12 @@ export interface UrlRecord {
   id: string;
   originalUrl: string;
   shortUrl: string;
+  domain?: string;
   clicks: number;
   status: LinkStatus;
   statusReason?: string;
+  expiresAt?: Date;
+  disabled: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -42,7 +47,13 @@ export interface ResolvedUrl {
   shortUrl: string;
   status: LinkStatus;
   statusReason?: string;
+  expiresAt?: Date;
+  /** Turned off by its owner (reversible, unlike a moderation block). */
+  disabled?: boolean;
 }
+
+/** Cache answer for a code known not to exist ("negative caching"). */
+export const CACHED_NOT_FOUND = "not-found";
 
 export interface NewUrl {
   originalUrl: string;
@@ -54,6 +65,7 @@ export interface NewUrl {
   lastScannedAt?: Date;
   /** Counter id behind a generated code (absent for aliases); used to recover the counter. */
   seq?: number;
+  expiresAt?: Date;
 }
 
 /**
@@ -63,6 +75,7 @@ export interface NewUrl {
 export interface UrlStore {
   /** @throws DuplicateShortCodeError when the code is taken. */
   create(data: NewUrl): Promise<UrlRecord>;
+  /** Null for unknown and deleted links. */
   findByShortUrl(shortUrl: string): Promise<ResolvedUrl | null>;
   incrementClicks(shortUrl: string): Promise<void>;
   /** Highest counter id stored so far (0 if none). */
@@ -71,9 +84,19 @@ export interface UrlStore {
 
 /** What the service needs from the cache (Redis in production). */
 export interface UrlCache {
-  getUrlMapping(shortUrl: string): Promise<ResolvedUrl | null>;
+  /** null = not cached; CACHED_NOT_FOUND = recently looked up and didn't exist. */
+  getUrlMapping(shortUrl: string): Promise<ResolvedUrl | typeof CACHED_NOT_FOUND | null>;
   setUrlMapping(link: ResolvedUrl): Promise<void>;
+  /** Remembers briefly that a code doesn't exist, so repeated misses skip MongoDB. */
+  setNotFound(shortUrl: string): Promise<void>;
   deleteUrlMapping(shortUrl: string): Promise<void>;
+}
+
+export interface CreateOptions {
+  /** Custom code (already format-validated); otherwise one is generated. */
+  alias?: string;
+  /** After this time the link answers 410 Gone. */
+  expiresAt?: Date;
 }
 
 /** Decides whether a destination is safe to shorten (UrlSafetyService in production). */
@@ -108,13 +131,12 @@ export class UrlService {
   }
 
   /**
-   * @param alias optional custom code (already format-validated); otherwise one is generated.
    * @throws UnsafeUrlError when the destination fails a safety check.
    * @throws AliasTakenError (409) when the alias is in use.
    * Suspicious-but-allowed destinations are created as "flagged" and the
    * reasons are returned as warnings.
    */
-  async createShortUrl(originalUrl: string, alias?: string) {
+  async createShortUrl(originalUrl: string, { alias, expiresAt }: CreateOptions = {}) {
     const verdict = await this.safety.assess(originalUrl);
     if (verdict.status === "blocked") {
       logger.warn("Rejected unsafe destination", {
@@ -131,12 +153,19 @@ export class UrlService {
       status: verdict.status,
       statusReason,
       lastScannedAt: verdict.scanned ? new Date() : undefined,
+      expiresAt,
     };
     const url = alias
       ? await this.insertWithAlias(fields, alias)
       : await this.insertWithGeneratedCode(fields);
     const shortUrl = url.shortUrl;
-    await this.warmCache({ originalUrl, shortUrl, status: verdict.status, statusReason });
+    await this.warmCache({
+      originalUrl,
+      shortUrl,
+      status: verdict.status,
+      statusReason,
+      expiresAt,
+    });
 
     return {
       id: url.id,
@@ -145,6 +174,7 @@ export class UrlService {
       fullUrl: `${this.baseUrl}/${shortUrl}`,
       status: verdict.status,
       warnings: verdict.status === "flagged" ? verdict.reasons : [],
+      expiresAt: url.expiresAt ?? null,
       createdAt: url.createdAt,
       updatedAt: url.updatedAt,
     };
@@ -155,14 +185,18 @@ export class UrlService {
    * click, so API lookups don't inflate analytics. Flagged links are
    * returned with their status so the caller can warn the user.
    *
-   * @throws NotFoundError when the code does not exist.
-   * @throws LinkBlockedError when the link was disabled; the destination is never revealed.
+   * @throws NotFoundError when the code does not exist or was deleted.
+   * @throws LinkBlockedError when moderation blocked the link.
+   * @throws LinkDisabledError when its owner turned it off.
+   * @throws LinkExpiredError after its expiry time.
+   * The destination is never revealed in any of these cases.
    */
   async getOriginalUrl(shortUrl: string): Promise<ResolvedUrl> {
     const link = await this.resolve(shortUrl);
-    if (link.status === "blocked") {
-      throw new LinkBlockedError();
-    }
+    // Abuse first: a blocked link must say so even if it also expired.
+    if (link.status === "blocked") throw new LinkBlockedError();
+    if (link.disabled) throw new LinkDisabledError();
+    if (link.expiresAt && link.expiresAt.getTime() <= Date.now()) throw new LinkExpiredError();
     return link;
   }
 
@@ -173,10 +207,15 @@ export class UrlService {
 
   private async resolve(shortUrl: string): Promise<ResolvedUrl> {
     const cached = await this.readCache(shortUrl);
+    if (cached === CACHED_NOT_FOUND) throw new NotFoundError("Short URL not found");
     if (cached) return cached;
 
     const link = await this.urlStore.findByShortUrl(shortUrl);
     if (!link) {
+      // Scanners and typos hit unknown codes repeatedly: remember the miss briefly.
+      await this.urlCache.setNotFound(shortUrl).catch((error: unknown) => {
+        logger.warn("Negative cache write failed", { shortUrl, message: errorMessage(error) });
+      });
       throw new NotFoundError("Short URL not found");
     }
 
@@ -254,7 +293,7 @@ export class UrlService {
   }
 
   /** Cache reads are best-effort: if Redis is down, fall through to MongoDB. */
-  private async readCache(shortUrl: string): Promise<ResolvedUrl | null> {
+  private async readCache(shortUrl: string): Promise<ResolvedUrl | typeof CACHED_NOT_FOUND | null> {
     try {
       return await this.urlCache.getUrlMapping(shortUrl);
     } catch (error) {

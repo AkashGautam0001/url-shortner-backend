@@ -15,7 +15,19 @@ import {
 } from "../../src/services/safety.service.js";
 import { ShortCodeCodec, type ShortCodeEncoder } from "../../src/shortcode/code-permutation.js";
 import { BlockIdAllocator, type IdCounter } from "../../src/shortcode/id-allocator.js";
-import { DuplicateShortCodeError, UrlService } from "../../src/services/url.service.js";
+import {
+  CACHED_NOT_FOUND,
+  DuplicateShortCodeError,
+  UrlService,
+} from "../../src/services/url.service.js";
+import {
+  LinkService,
+  type LinkChanges,
+  type LinkListQuery,
+  type LinkPage,
+  type LinkStore,
+} from "../../src/services/link.service.js";
+import { BadRequestError } from "../../src/utils/errors/app.error.js";
 import type {
   NewUrl,
   ResolvedUrl,
@@ -28,10 +40,14 @@ export interface StoredLink extends UrlRecord {
   domain: string;
   lastScannedAt?: Date;
   seq?: number;
+  deletedAt?: Date;
 }
 
-/** In-memory UrlStore: behaves like MongoDB for the operations the service uses. */
-export class InMemoryUrlStore implements UrlStore {
+const isLive = (link: StoredLink | undefined): link is StoredLink =>
+  link !== undefined && link.deletedAt === undefined;
+
+/** In-memory UrlStore + LinkStore: behaves like MongoDB for the operations the services use. */
+export class InMemoryUrlStore implements UrlStore, LinkStore {
   readonly records = new Map<string, StoredLink>();
 
   async create(data: NewUrl): Promise<UrlRecord> {
@@ -42,6 +58,7 @@ export class InMemoryUrlStore implements UrlStore {
     const record: StoredLink = {
       id: String(this.records.size + 1),
       ...data,
+      disabled: false,
       clicks: 0,
       createdAt: now,
       updatedAt: now,
@@ -52,14 +69,64 @@ export class InMemoryUrlStore implements UrlStore {
 
   async findByShortUrl(shortUrl: string): Promise<ResolvedUrl | null> {
     const record = this.records.get(shortUrl);
-    if (!record) return null;
+    if (!isLive(record)) return null;
     const link: ResolvedUrl = {
       originalUrl: record.originalUrl,
       shortUrl: record.shortUrl,
       status: record.status,
     };
     if (record.statusReason) link.statusReason = record.statusReason;
+    if (record.expiresAt) link.expiresAt = record.expiresAt;
+    if (record.disabled) link.disabled = true;
     return link;
+  }
+
+  async findDetails(shortUrl: string): Promise<UrlRecord | null> {
+    const record = this.records.get(shortUrl);
+    return isLive(record) ? { ...record } : null;
+  }
+
+  /** Newest first; the cursor is the numeric id of the last item. */
+  async list({ limit, cursor, status, domain }: LinkListQuery): Promise<LinkPage> {
+    let before = Infinity;
+    if (cursor !== undefined) {
+      before = Number(cursor);
+      if (!Number.isInteger(before)) throw new BadRequestError("Invalid cursor");
+    }
+    const rows = [...this.records.values()]
+      .filter(isLive)
+      .filter((link) => Number(link.id) < before)
+      .filter((link) => !status || link.status === status)
+      .filter((link) => !domain || domainSuffixes(link.domain).includes(domain))
+      .sort((a, b) => Number(b.id) - Number(a.id))
+      .slice(0, limit + 1);
+    const page = rows.slice(0, limit);
+    return {
+      items: page.map((link) => ({ ...link })),
+      nextCursor: rows.length > limit ? page[page.length - 1].id : null,
+    };
+  }
+
+  async update(
+    shortUrl: string,
+    expectedStatus: LinkStatus,
+    changes: LinkChanges,
+  ): Promise<UrlRecord | null> {
+    const record = this.records.get(shortUrl);
+    if (!isLive(record) || record.status !== expectedStatus) return null;
+    for (const [field, value] of Object.entries(changes)) {
+      if (value === undefined) continue;
+      (record as unknown as Record<string, unknown>)[field] = value === null ? undefined : value;
+    }
+    record.updatedAt = new Date();
+    return { ...record };
+  }
+
+  async softDelete(shortUrl: string, at: Date): Promise<boolean> {
+    const record = this.records.get(shortUrl);
+    if (!isLive(record)) return false;
+    record.deletedAt = at;
+    return true;
   }
 
   async incrementClicks(shortUrl: string): Promise<void> {
@@ -99,20 +166,29 @@ export class InMemoryIdCounter implements IdCounter {
   }
 }
 
-/** In-memory UrlCache: a key/value map. */
+/** In-memory UrlCache: a key/value map plus a set of known-missing codes. */
 export class InMemoryUrlCache implements UrlCache {
   readonly mappings = new Map<string, ResolvedUrl>();
+  readonly notFound = new Set<string>();
 
-  async getUrlMapping(shortUrl: string): Promise<ResolvedUrl | null> {
+  async getUrlMapping(shortUrl: string): Promise<ResolvedUrl | typeof CACHED_NOT_FOUND | null> {
+    if (this.notFound.has(shortUrl)) return CACHED_NOT_FOUND;
     const link = this.mappings.get(shortUrl);
     return link ? { ...link } : null;
   }
 
+  async setNotFound(shortUrl: string): Promise<void> {
+    this.mappings.delete(shortUrl);
+    this.notFound.add(shortUrl);
+  }
+
   async setUrlMapping(link: ResolvedUrl): Promise<void> {
+    this.notFound.delete(link.shortUrl);
     this.mappings.set(link.shortUrl, { ...link });
   }
 
   async deleteUrlMapping(shortUrl: string): Promise<void> {
+    this.notFound.delete(shortUrl);
     this.mappings.delete(shortUrl);
   }
 }
@@ -161,7 +237,8 @@ export class InMemoryModerationStore implements ModerationStore, DomainBlocklist
   }
 
   async findLinkStatus(shortUrl: string): Promise<LinkStatus | null> {
-    return this.links.get(shortUrl)?.status ?? null;
+    const link = this.links.get(shortUrl);
+    return isLive(link) ? link.status : null;
   }
 
   async setLinkStatus(shortUrl: string, status: LinkStatus, reason?: string): Promise<boolean> {
@@ -174,7 +251,8 @@ export class InMemoryModerationStore implements ModerationStore, DomainBlocklist
 
   async findLinksDueForScan(scannedBefore: Date, limit: number): Promise<ScanCandidate[]> {
     return [...this.links.values()]
-      .filter((link) => link.status !== "blocked")
+      .filter((link) => link.status !== "blocked" && isLive(link))
+      .filter((link) => !link.expiresAt || link.expiresAt > new Date())
       .filter((link) => !link.lastScannedAt || link.lastScannedAt < scannedBefore)
       .sort((a, b) => (a.lastScannedAt?.getTime() ?? 0) - (b.lastScannedAt?.getTime() ?? 0))
       .slice(0, limit)
@@ -281,7 +359,8 @@ export function createInMemoryService(
     reportsToFlag: options.reportsToFlag ?? 3,
     ipHashSecret: TEST_IP_HASH_SECRET,
   });
-  return { store, cache, counter, ids, moderationStore, safety, service, moderation };
+  const links = new LinkService(store, cache, safety, TEST_BASE_URL);
+  return { store, cache, counter, ids, moderationStore, safety, service, links, moderation };
 }
 
 /** Health dependencies where every check passes and no shutdown is in progress. */

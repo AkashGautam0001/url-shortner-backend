@@ -8,6 +8,7 @@ const buildApp = (health: Partial<HealthDependencies> = {}) => {
   const ctx = createInMemoryService();
   const app = createApp({
     urlService: ctx.service,
+    links: ctx.links,
     moderation: ctx.moderation,
     health: { ...healthyDeps(), ...health },
     security: testSecurity(),

@@ -22,6 +22,7 @@ describe("Trust and safety over HTTP", () => {
   const build = (overrides: Parameters<typeof testSecurity>[0] = {}) =>
     createApp({
       urlService: ctx.service,
+      links: ctx.links,
       moderation: ctx.moderation,
       adminToken: ADMIN_TOKEN,
       health: healthyDeps(),
@@ -196,6 +197,7 @@ describe("Trust and safety over HTTP", () => {
     it("is disabled entirely when no admin token is configured", async () => {
       app = createApp({
         urlService: ctx.service,
+        links: ctx.links,
         moderation: ctx.moderation,
         health: healthyDeps(),
         security: testSecurity(),

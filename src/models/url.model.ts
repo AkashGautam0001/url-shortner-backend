@@ -14,6 +14,12 @@ export interface IUrl extends Document {
   lastScannedAt?: Date;
   /** Counter id behind a generated code; absent for custom aliases and older links. */
   seq?: number;
+  /** After this the link answers 410. The document is kept (see below). */
+  expiresAt?: Date;
+  /** Turned off by its owner. */
+  disabled?: boolean;
+  /** Soft delete: the code stays taken forever. */
+  deletedAt?: Date;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -35,13 +41,21 @@ const urlSchema = new Schema<IUrl>(
     statusReason: { type: String },
     lastScannedAt: { type: Date },
     seq: { type: Number },
+    expiresAt: { type: Date },
+    disabled: { type: Boolean },
+    deletedAt: { type: Date },
   },
   { timestamps: true },
 );
 
-urlSchema.index({ createdAt: -1 });
-// Domain-wide blocks: exact match or prefix regex ("^com\.evil\.") both use this index.
-urlSchema.index({ domainKey: 1 });
+// No TTL index on expiresAt on purpose: deleting an expired link would free its
+// code, and someone could re-register a popular alias and inherit its traffic.
+
+// Listing: newest first (_id order), optionally filtered by status or domain.
+urlSchema.index({ status: 1, _id: -1 });
+// Domain-wide blocks and domain filters: exact match or prefix regex
+// ("^com\.evil\.") both use this index, already sorted for listing.
+urlSchema.index({ domainKey: 1, _id: -1 });
 // Re-scan job: oldest-scanned, non-blocked links first.
 urlSchema.index({ status: 1, lastScannedAt: 1 });
 // Counter recovery: highest seq in one index read. Sparse: aliases have none.

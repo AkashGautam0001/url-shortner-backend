@@ -18,6 +18,7 @@ import { createRedirectHandler } from "./controllers/url.controller.js";
 import { createHealthRouter, type HealthDependencies } from "./controllers/health.controller.js";
 import type { UrlService } from "./services/url.service.js";
 import type { ModerationService } from "./services/moderation.service.js";
+import type { LinkService } from "./services/link.service.js";
 import { createContextFactory } from "./routers/trpc/context.js";
 import { NotFoundError } from "./utils/errors/app.error.js";
 
@@ -35,6 +36,7 @@ export interface SecurityOptions {
 
 export interface AppDependencies {
   urlService: UrlService;
+  links: LinkService;
   moderation: ModerationService;
   /** Bearer token for admin.* procedures; the admin API is disabled when unset. */
   adminToken?: string;
@@ -53,6 +55,7 @@ export interface AppDependencies {
  */
 export function createApp({
   urlService,
+  links,
   moderation,
   adminToken,
   health,
@@ -80,7 +83,7 @@ export function createApp({
   app.use(
     "/trpc",
     createExpressMiddleware({
-      router: createTrpcRouter({ urlService, moderation }),
+      router: createTrpcRouter({ urlService, links, moderation }),
       createContext: createContextFactory(adminToken),
       allowBatching: false,
       maxBodySize: MAX_BODY_BYTES,

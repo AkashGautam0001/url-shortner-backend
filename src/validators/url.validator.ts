@@ -77,9 +77,23 @@ export const originalUrlSchema = z
     }
   });
 
+/** Longest allowed lifetime for an expiring link. */
+const MAX_EXPIRY_MS = 10 * 365 * 24 * 60 * 60 * 1000;
+
+/** ISO 8601 timestamp with a timezone (e.g. "2027-01-31T23:59:59Z"), in the future. */
+export const expiresAtSchema = z.iso
+  .datetime({ offset: true, message: "Must be an ISO 8601 date-time with a timezone" })
+  .transform((value) => new Date(value))
+  .refine((date) => date.getTime() > Date.now(), "Expiry must be in the future")
+  .refine(
+    (date) => date.getTime() <= Date.now() + MAX_EXPIRY_MS,
+    "Expiry must be at most 10 years ahead",
+  );
+
 export const createUrlSchema = z.object({
   originalUrl: originalUrlSchema,
   alias: aliasSchema.optional(),
+  expiresAt: expiresAtSchema.optional(),
 });
 
 export const getOriginalUrlSchema = z.object({ shortUrl: shortCodeSchema });
@@ -109,3 +123,28 @@ export const listReportsSchema = z.object({
 });
 
 export const resolveReportsSchema = z.object({ shortUrl: shortCodeSchema });
+
+export const linkRefSchema = z.object({ shortUrl: shortCodeSchema });
+
+export const updateLinkSchema = z
+  .object({
+    shortUrl: shortCodeSchema,
+    originalUrl: originalUrlSchema.optional(),
+    /** null removes the expiry. */
+    expiresAt: expiresAtSchema.nullable().optional(),
+    disabled: z.boolean().optional(),
+  })
+  .refine(
+    (input) =>
+      input.originalUrl !== undefined ||
+      input.expiresAt !== undefined ||
+      input.disabled !== undefined,
+    "Nothing to update: send originalUrl, expiresAt or disabled",
+  );
+
+export const listLinksSchema = z.object({
+  limit: z.number().int().min(1).max(100).default(20),
+  cursor: z.string().min(1).max(100).optional(),
+  status: z.enum(["active", "flagged", "blocked"]).optional(),
+  domain: z.string().trim().min(1).max(253).optional(),
+});

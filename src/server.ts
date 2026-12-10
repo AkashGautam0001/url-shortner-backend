@@ -13,6 +13,7 @@ import {
 } from "./config/redis.js";
 import { createApp } from "./app.js";
 import { UrlService } from "./services/url.service.js";
+import { LinkService } from "./services/link.service.js";
 import { UrlRepository } from "./repositories/url.repository.js";
 import { CacheRepository } from "./repositories/cache.repository.js";
 import { RedisIdCounter } from "./repositories/counter.repository.js";
@@ -61,16 +62,19 @@ async function main(): Promise<void> {
     logger.warn("SAFE_BROWSING_API_KEY not set: reputation checks and re-scans are disabled");
   }
 
+  const urlRepository = new UrlRepository();
+  const safety = new UrlSafetyService(moderationRepository, threatChecker);
   const urlService = new UrlService({
-    store: new UrlRepository(),
+    store: urlRepository,
     cache,
-    safety: new UrlSafetyService(moderationRepository, threatChecker),
+    safety,
     ids: new BlockIdAllocator(new RedisIdCounter(), serverConfig.ID_BLOCK_SIZE),
     codes: new ShortCodeCodec(serverConfig.SHORT_CODE_SECRET),
   });
   // If Redis lost the counter, move it past every stored id before serving.
   const maxSeq = await urlService.recoverIdCounter();
   logger.info("Short code counter checked", { maxSeq });
+  const links = new LinkService(urlRepository, cache, safety);
   const moderation = new ModerationService(moderationRepository, cache, threatChecker, {
     reportsToFlag: serverConfig.REPORTS_TO_FLAG,
     ipHashSecret: serverConfig.IP_HASH_SECRET,
@@ -87,6 +91,7 @@ async function main(): Promise<void> {
 
   const app = createApp({
     urlService,
+    links,
     moderation,
     adminToken: serverConfig.ADMIN_API_TOKEN,
     health: {

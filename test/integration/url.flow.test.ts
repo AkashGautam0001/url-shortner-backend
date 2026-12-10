@@ -21,6 +21,7 @@ import { UrlRepository } from "../../src/repositories/url.repository.js";
 import { ModerationService } from "../../src/services/moderation.service.js";
 import { UrlSafetyService } from "../../src/services/safety.service.js";
 import { UrlService } from "../../src/services/url.service.js";
+import { LinkService } from "../../src/services/link.service.js";
 
 /**
  * End-to-end flow against real MongoDB and Redis (Testcontainers):
@@ -49,6 +50,11 @@ const buildApp = (
   const moderationRepository = new ModerationRepository();
   return createApp({
     urlService: buildService(idBlockSize),
+    links: new LinkService(
+      new UrlRepository(),
+      cache,
+      new UrlSafetyService(moderationRepository, null),
+    ),
     moderation: new ModerationService(moderationRepository, cache, null, {
       reportsToFlag: 2,
       ipHashSecret: "integration-ip-hash-secret",
@@ -172,6 +178,122 @@ describe("URL flow (MongoDB + Redis)", () => {
       expect(await redisClient.get(COUNTER_KEY)).toBe("500");
       await counter.ensureAtLeast(3_521_614_606_207);
       expect(await redisClient.get(COUNTER_KEY)).toBe("3521614606207");
+    });
+  });
+
+  describe("link lifecycle", () => {
+    const manage = (procedure: string, input: unknown) =>
+      request(app)
+        .post(`/trpc/links.${procedure}`)
+        .set("Authorization", `Bearer ${ADMIN_TOKEN}`)
+        .send(input as object);
+    const list = (input: unknown) =>
+      request(app)
+        .get(`/trpc/links.list?input=${encodeURIComponent(JSON.stringify(input))}`)
+        .set("Authorization", `Bearer ${ADMIN_TOKEN}`);
+
+    it("pages with an opaque _id cursor, newest first, and filters by domain", async () => {
+      for (const url of [
+        "https://example.com/1",
+        "https://docs.example.com/2",
+        "https://other.org/3",
+        "https://example.com/4",
+      ]) {
+        await createLink(url);
+      }
+
+      const first = (await list({ limit: 2, domain: "example.com" })).body.result.data;
+      expect(first.items.map((l: { originalUrl: string }) => l.originalUrl)).toEqual([
+        "https://example.com/4",
+        "https://docs.example.com/2",
+      ]);
+      const second = (await list({ limit: 2, domain: "example.com", cursor: first.nextCursor }))
+        .body.result.data;
+      expect(second.items.map((l: { originalUrl: string }) => l.originalUrl)).toEqual([
+        "https://example.com/1",
+      ]);
+      expect(second.nextCursor).toBeNull();
+
+      expect((await list({ limit: 2, cursor: "bm90LWFuLWlk" })).status).toBe(400);
+    });
+
+    it("updates the destination in MongoDB and the next redirect uses it", async () => {
+      const { shortUrl } = await createLink("https://example.com/old");
+      await request(app).get(`/${shortUrl}`).expect(302); // cached
+
+      await manage("update", { shortUrl, originalUrl: "https://example.org/new" }).expect(200);
+
+      expect(await Url.findOne({ shortUrl }).lean()).toMatchObject({
+        originalUrl: "https://example.org/new",
+        domain: "example.org",
+        domainKey: "org.example",
+      });
+      expect((await request(app).get(`/${shortUrl}`)).headers.location).toBe(
+        "https://example.org/new",
+      );
+    });
+
+    it("the update is guarded by the status read first (no lost moderation block)", async () => {
+      const { shortUrl } = await createLink("https://example.com/");
+      const repository = new UrlRepository();
+      await Url.updateOne({ shortUrl }, { $set: { status: "blocked" } }); // concurrent block
+
+      const result = await repository.update(shortUrl, "active", {
+        originalUrl: "https://example.org/",
+      });
+
+      expect(result).toBeNull();
+      expect((await Url.findOne({ shortUrl }).lean())?.originalUrl).toBe("https://example.com/");
+    });
+
+    it("soft delete keeps the document so the alias stays taken", async () => {
+      await request(app)
+        .post("/trpc/url.create")
+        .send({ originalUrl: "https://example.com/", alias: "keep-me" })
+        .expect(200);
+
+      await manage("delete", { shortUrl: "keep-me" }).expect(200);
+
+      expect((await Url.findOne({ shortUrl: "keep-me" }).lean())?.deletedAt).toBeInstanceOf(Date);
+      await request(app).get("/keep-me").expect(404);
+      const again = await request(app)
+        .post("/trpc/url.create")
+        .send({ originalUrl: "https://evil.example/", alias: "keep-me" });
+      expect(again.status).toBe(409);
+    });
+
+    it("caches the expiry with the link and answers 410 once it passes", async () => {
+      const expiresAt = new Date(Date.now() + 60 * 60 * 1000);
+      const res = await request(app)
+        .post("/trpc/url.create")
+        .send({ originalUrl: "https://example.com/", expiresAt: expiresAt.toISOString() });
+      const { shortUrl } = res.body.result.data;
+
+      expect(JSON.parse((await redisClient.get(`url:${shortUrl}`))!)).toMatchObject({
+        e: expiresAt.getTime(),
+      });
+
+      await Url.updateOne({ shortUrl }, { $set: { expiresAt: new Date(Date.now() - 1000) } });
+      await redisClient.del(`url:${shortUrl}`);
+      const gone = await request(app).get(`/${shortUrl}`);
+      expect(gone.status).toBe(410);
+      expect(gone.body.code).toBe("LINK_EXPIRED");
+    });
+
+    it("negative-caches unknown codes in Redis for 60 seconds", async () => {
+      await request(app).get("/unknown1").expect(404);
+
+      expect(await redisClient.get("url:unknown1")).toBe("-");
+      const ttl = await redisClient.ttl("url:unknown1");
+      expect(ttl).toBeGreaterThan(0);
+      expect(ttl).toBeLessThanOrEqual(60);
+      await request(app).get("/unknown1").expect(404);
+    });
+
+    it("has no TTL index on expiresAt (expired links are kept on purpose)", async () => {
+      const indexes = await Url.collection.indexes();
+      expect(indexes.some((index) => "expiresAt" in index.key)).toBe(false);
+      expect(indexes.some((index) => index.key.status === 1 && index.key._id === -1)).toBe(true);
     });
   });
 

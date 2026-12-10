@@ -109,3 +109,17 @@ export class LinkBlockedError extends AppError {
     super(message, 410, "LINK_BLOCKED", "FORBIDDEN");
   }
 }
+
+/** The link's expiry time has passed. */
+export class LinkExpiredError extends AppError {
+  constructor(message = "This link has expired") {
+    super(message, 410, "LINK_EXPIRED", "NOT_FOUND");
+  }
+}
+
+/** Its owner turned the link off (can be turned back on). */
+export class LinkDisabledError extends AppError {
+  constructor(message = "This link has been disabled by its owner") {
+    super(message, 410, "LINK_DISABLED", "NOT_FOUND");
+  }
+}

@@ -49,7 +49,9 @@ export class ModerationRepository implements ModerationStore, DomainBlocklist {
   }
 
   async findLinkStatus(shortUrl: string): Promise<LinkStatus | null> {
-    const link = await Url.findOne({ shortUrl }).select({ _id: 0, status: 1 }).lean();
+    const link = await Url.findOne({ shortUrl, deletedAt: { $exists: false } })
+      .select({ _id: 0, status: 1 })
+      .lean();
     if (!link) return null;
     return link.status ?? "active";
   }
@@ -63,9 +65,14 @@ export class ModerationRepository implements ModerationStore, DomainBlocklist {
   }
 
   async findLinksDueForScan(scannedBefore: Date, limit: number): Promise<ScanCandidate[]> {
+    // Deleted and expired links can't be visited, so they aren't worth API quota.
     return Url.find({
       status: { $in: ["active", "flagged"] },
-      $or: [{ lastScannedAt: { $exists: false } }, { lastScannedAt: { $lt: scannedBefore } }],
+      deletedAt: { $exists: false },
+      $and: [
+        { $or: [{ lastScannedAt: { $exists: false } }, { lastScannedAt: { $lt: scannedBefore } }] },
+        { $or: [{ expiresAt: { $exists: false } }, { expiresAt: { $gt: new Date() } }] },
+      ],
     })
       .sort({ lastScannedAt: 1 })
       .limit(limit)

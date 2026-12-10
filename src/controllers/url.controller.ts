@@ -20,9 +20,12 @@ import {
  * backed by in-memory fakes.
  */
 export const createUrlController = (urlService: UrlService, moderation: ModerationService) => ({
-  create: publicProcedure
-    .input(createUrlSchema)
-    .mutation(({ input }) => urlService.createShortUrl(input.originalUrl, input.alias)),
+  create: publicProcedure.input(createUrlSchema).mutation(({ input }) =>
+    urlService.createShortUrl(input.originalUrl, {
+      alias: input.alias,
+      expiresAt: input.expiresAt,
+    }),
+  ),
 
   getOriginalUrl: publicProcedure
     .input(getOriginalUrlSchema)

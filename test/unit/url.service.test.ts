@@ -210,7 +210,7 @@ describe("UrlService custom aliases", () => {
   });
 
   it("creates a link with the alias as its code, without using a counter id", async () => {
-    const link = await ctx.service.createShortUrl("https://example.com", "launch-2027");
+    const link = await ctx.service.createShortUrl("https://example.com", { alias: "launch-2027" });
 
     expect(link.shortUrl).toBe("launch-2027");
     expect(link.fullUrl).toBe(`${TEST_BASE_URL}/launch-2027`);
@@ -222,9 +222,9 @@ describe("UrlService custom aliases", () => {
   });
 
   it("rejects an alias that is taken", async () => {
-    await ctx.service.createShortUrl("https://example.com/a", "promo");
+    await ctx.service.createShortUrl("https://example.com/a", { alias: "promo" });
     await expect(
-      ctx.service.createShortUrl("https://example.com/b", "promo"),
+      ctx.service.createShortUrl("https://example.com/b", { alias: "promo" }),
     ).rejects.toBeInstanceOf(AliasTakenError);
     expect(ctx.store.records.get("promo")?.originalUrl).toBe("https://example.com/a");
   });
@@ -232,21 +232,21 @@ describe("UrlService custom aliases", () => {
   it.each(["health", "READY", "Admin", "trpc"])(
     "rejects the reserved alias %s (case-insensitive)",
     async (alias) => {
-      await expect(ctx.service.createShortUrl("https://example.com", alias)).rejects.toBeInstanceOf(
-        AliasTakenError,
-      );
+      await expect(
+        ctx.service.createShortUrl("https://example.com", { alias: alias }),
+      ).rejects.toBeInstanceOf(AliasTakenError);
     },
   );
 
   it("runs the safety checks before taking the alias", async () => {
-    await expect(ctx.service.createShortUrl("http://127.0.0.1/", "my-alias")).rejects.toMatchObject(
-      { code: "UNSAFE_URL" },
-    );
+    await expect(
+      ctx.service.createShortUrl("http://127.0.0.1/", { alias: "my-alias" }),
+    ).rejects.toMatchObject({ code: "UNSAFE_URL" });
     expect(ctx.store.records.has("my-alias")).toBe(false);
   });
 
   it("a generated code that an alias already took is skipped", async () => {
-    await ctx.service.createShortUrl("https://example.com/alias", testCodec.encode(1));
+    await ctx.service.createShortUrl("https://example.com/alias", { alias: testCodec.encode(1) });
 
     const generated = await ctx.service.createShortUrl("https://example.com/generated");
 

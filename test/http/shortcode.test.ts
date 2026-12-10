@@ -20,6 +20,7 @@ describe("Short codes and aliases over HTTP", () => {
     ctx = createInMemoryService();
     app = createApp({
       urlService: ctx.service,
+      links: ctx.links,
       moderation: ctx.moderation,
       health: healthyDeps(),
       security: testSecurity(),
