@@ -1,9 +1,8 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import request from "supertest";
-import mongoose from "mongoose";
 import { createApp } from "../../src/app.js";
-import { connectDB } from "../../src/config/db.config.js";
-import { closeRedis, initRedis, redisClient } from "../../src/config/redis.js";
+import { connectDB, disconnectDB, pingDB } from "../../src/config/db.config.js";
+import { closeRedis, initRedis, pingRedis, redisClient } from "../../src/config/redis.js";
 import { Url } from "../../src/models/url.model.js";
 import { CacheRepository } from "../../src/repositories/cache.repository.js";
 import { UrlRepository } from "../../src/repositories/url.repository.js";
@@ -16,6 +15,11 @@ import { UrlService } from "../../src/services/url.service.js";
 
 const app = createApp({
   urlService: new UrlService(new UrlRepository(), new CacheRepository()),
+  health: {
+    checks: { mongodb: pingDB },
+    optionalChecks: { redis: pingRedis },
+    isShuttingDown: () => false,
+  },
 });
 
 const clicksOf = async (shortUrl: string) => (await Url.findOne({ shortUrl }).lean())?.clicks ?? 0;
@@ -34,7 +38,7 @@ describe("URL flow (MongoDB + Redis)", () => {
   });
 
   afterAll(async () => {
-    await mongoose.disconnect();
+    await disconnectDB();
     await closeRedis();
   });
 
@@ -95,5 +99,42 @@ describe("URL flow (MongoDB + Redis)", () => {
 
     expect(shortUrlIndexes).toHaveLength(1);
     expect(shortUrlIndexes[0].unique).toBe(true);
+  });
+
+  it("reports ready when MongoDB and Redis are up", async () => {
+    const res = await request(app).get("/ready");
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ status: "ready", checks: { mongodb: "up", redis: "up" } });
+  });
+
+  describe("when Redis goes down", () => {
+    it("keeps redirecting from MongoDB, fails creation with 503, and stays ready but degraded", async () => {
+      const { shortUrl } = await createLink("https://example.com/landing");
+      redisClient.destroy();
+
+      try {
+        const redirect = await request(app).get(`/${shortUrl}`);
+        expect(redirect.status).toBe(302);
+        expect(redirect.headers.location).toBe("https://example.com/landing");
+
+        const create = await request(app)
+          .post("/trpc/url.create")
+          .send({ originalUrl: "https://example.com/new" });
+        expect(create.status).toBe(503);
+        expect(create.body.error.data.code).toBe("SERVICE_UNAVAILABLE");
+
+        const ready = await request(app).get("/ready");
+        expect(ready.status).toBe(200);
+        expect(ready.body).toEqual({
+          status: "degraded",
+          checks: { mongodb: "up", redis: "down" },
+        });
+
+        const health = await request(app).get("/health");
+        expect(health.status).toBe(200);
+      } finally {
+        await initRedis();
+      }
+    });
   });
 });

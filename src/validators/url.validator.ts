@@ -13,6 +13,21 @@ export const SHORT_CODE_REGEX = /^[0-9a-zA-Z]{1,16}$/;
 
 export const shortCodeSchema = z.string().regex(SHORT_CODE_REGEX, "Invalid short code");
 
+/**
+ * Single-segment paths the app serves itself. They are valid base62, so the
+ * counter would eventually generate them; such a link would be shadowed by
+ * the route and never redirect. The service skips these codes.
+ */
+export const RESERVED_SHORT_CODES: ReadonlySet<string> = new Set([
+  "health",
+  "ready",
+  "metrics",
+  "api",
+  "trpc",
+  "admin",
+  "docs",
+]);
+
 const ownHostname = new URL(serverConfig.BASE_URL).hostname.toLowerCase();
 
 /**

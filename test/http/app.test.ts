@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import request from "supertest";
 import type { Express } from "express";
 import { createApp } from "../../src/app.js";
-import { createInMemoryService, TEST_BASE_URL } from "../fakes/in-memory.js";
+import { createInMemoryService, healthyDeps, TEST_BASE_URL } from "../fakes/in-memory.js";
 
 /**
  * Drives the real Express app + tRPC stack over HTTP, with in-memory
@@ -24,7 +24,7 @@ describe("HTTP API", () => {
 
   beforeEach(() => {
     ctx = createInMemoryService();
-    app = createApp({ urlService: ctx.service });
+    app = createApp({ urlService: ctx.service, health: healthyDeps() });
   });
 
   describe("GET /api/v1/ping", () => {
@@ -124,8 +124,8 @@ describe("HTTP API", () => {
     });
 
     it("hides internal error details behind a generic 500", async () => {
-      vi.spyOn(ctx.cache, "getUrlMapping").mockRejectedValue(
-        new Error("redis exploded: password=hunter2"),
+      vi.spyOn(ctx.store, "findByShortUrl").mockRejectedValue(
+        new Error("mongo exploded: password=hunter2"),
       );
 
       const res = await request(app).get("/abc");
@@ -167,8 +167,8 @@ describe("HTTP API", () => {
     });
 
     it("hides internal error details behind a generic INTERNAL_SERVER_ERROR", async () => {
-      vi.spyOn(ctx.cache, "getUrlMapping").mockRejectedValue(
-        new Error("redis exploded: password=hunter2"),
+      vi.spyOn(ctx.store, "findByShortUrl").mockRejectedValue(
+        new Error("mongo exploded: password=hunter2"),
       );
 
       const res = await request(app).get(lookupPath("abc"));

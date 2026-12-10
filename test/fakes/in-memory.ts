@@ -38,7 +38,8 @@ export class InMemoryUrlStore implements UrlStore {
 
 /** In-memory UrlCache: an INCR counter plus a key/value map. */
 export class InMemoryUrlCache implements UrlCache {
-  private counter = 0;
+  /** Last id handed out; set it to make the next id predictable. */
+  counter = 0;
   readonly mappings = new Map<string, string>();
 
   async getNextId(): Promise<number> {
@@ -63,3 +64,10 @@ export function createInMemoryService() {
   const service = new UrlService(store, cache, TEST_BASE_URL);
   return { store, cache, service };
 }
+
+/** Health dependencies where every check passes and no shutdown is in progress. */
+export const healthyDeps = () => ({
+  checks: { mongodb: async () => {} },
+  optionalChecks: { redis: async () => {} },
+  isShuttingDown: () => false,
+});

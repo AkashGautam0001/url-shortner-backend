@@ -24,7 +24,8 @@ export type AppErrorCode =
   | "CONFLICT"
   | "TOO_MANY_REQUESTS"
   | "INTERNAL_SERVER_ERROR"
-  | "NOT_IMPLEMENTED";
+  | "NOT_IMPLEMENTED"
+  | "SERVICE_UNAVAILABLE";
 
 export class BadRequestError extends AppError {
   constructor(message = "Bad request") {
@@ -71,5 +72,12 @@ export class InternalServerError extends AppError {
 export class NotImplementedError extends AppError {
   constructor(message = "Not implemented") {
     super(message, 501, "NOT_IMPLEMENTED");
+  }
+}
+
+/** A dependency is temporarily down; clients may retry later. */
+export class ServiceUnavailableError extends AppError {
+  constructor(message = "Service temporarily unavailable") {
+    super(message, 503, "SERVICE_UNAVAILABLE");
   }
 }

@@ -2,32 +2,54 @@ import { createClient } from "redis";
 import logger from "./logger.config.js";
 import { serverConfig } from "./index.js";
 
+/** Give up on the *initial* connection after this many retries (fail fast at startup). */
+const STARTUP_MAX_RETRIES = 5;
+const MAX_BACKOFF_MS = 5_000;
+
+let hasConnected = false;
+
 export const redisClient = createClient({
   username: serverConfig.REDIS_USERNAME,
   password: serverConfig.REDIS_PASSWORD,
+  // While Redis is down, reject commands immediately instead of queueing
+  // them in memory, so callers can fall back (e.g. redirects read MongoDB).
+  disableOfflineQueue: true,
   socket: {
     host: serverConfig.REDIS_HOST,
     port: serverConfig.REDIS_PORT,
+    connectTimeout: 5_000,
+    reconnectStrategy: (retries, cause) => {
+      if (!hasConnected && retries >= STARTUP_MAX_RETRIES) {
+        // Dual-stack connect failures are AggregateErrors with an empty message.
+        const reason = cause.message || (cause as NodeJS.ErrnoException).code || cause.name;
+        return new Error(`Could not connect to Redis: ${reason}`);
+      }
+      // Exponential backoff with jitter, capped; keeps reconnecting forever after startup.
+      const backoff = Math.min(100 * 2 ** retries, MAX_BACKOFF_MS);
+      return backoff + Math.floor(Math.random() * 100);
+    },
   },
 });
 
-redisClient.on("error", (err) => logger.info("Redis Client Error", err));
-redisClient.on("connect", () => logger.info("Redis Client Connected"));
+redisClient.on("error", (error: Error) => logger.error("Redis error", { message: error.message }));
+redisClient.on("reconnecting", () => logger.warn("Redis reconnecting"));
+redisClient.on("ready", () => {
+  hasConnected = true;
+  logger.info("Redis ready");
+});
 
-export async function initRedis() {
-  try {
-    await redisClient.connect();
-    logger.info("Connected to Redis successfully");
-  } catch (error) {
-    logger.info("Error connecting to Redis:", error);
-  }
+/** Connects to Redis. Throws if it can't connect, so startup fails fast. */
+export async function initRedis(): Promise<void> {
+  await redisClient.connect();
 }
 
-export async function closeRedis() {
-  try {
-    await redisClient.quit();
-    logger.info("Disconnected from Redis successfully");
-  } catch (error) {
-    logger.info("Error disconnecting from Redis:", error);
-  }
+export async function closeRedis(): Promise<void> {
+  if (!redisClient.isOpen) return;
+  await redisClient.close();
+  logger.info("Disconnected from Redis");
+}
+
+/** Readiness probe. Fails immediately while disconnected (offline queue is disabled). */
+export async function pingRedis(): Promise<void> {
+  await redisClient.ping();
 }

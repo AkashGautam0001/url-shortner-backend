@@ -1,6 +1,10 @@
 import { serverConfig } from "../config/index.js";
+import logger from "../config/logger.config.js";
 import { toBase62 } from "../utils/base62.js";
-import { NotFoundError } from "../utils/errors/app.error.js";
+import { NotFoundError, ServiceUnavailableError } from "../utils/errors/app.error.js";
+import { RESERVED_SHORT_CODES } from "../validators/url.validator.js";
+
+const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 export interface UrlRecord {
   id: string;
@@ -41,10 +45,9 @@ export class UrlService {
   ) {}
 
   async createShortUrl(originalUrl: string) {
-    const nextId = await this.urlCache.getNextId();
-    const shortUrl = toBase62(nextId);
+    const shortUrl = await this.allocateShortCode();
     const url = await this.urlStore.create({ originalUrl, shortUrl });
-    await this.urlCache.setUrlMapping(shortUrl, originalUrl);
+    await this.warmCache(shortUrl, originalUrl);
 
     return {
       id: url.id,
@@ -64,7 +67,7 @@ export class UrlService {
    * @throws NotFoundError when the code does not exist.
    */
   async getOriginalUrl(shortUrl: string): Promise<ResolvedUrl> {
-    const cached = await this.urlCache.getUrlMapping(shortUrl);
+    const cached = await this.readCache(shortUrl);
     if (cached) {
       return { originalUrl: cached, shortUrl };
     }
@@ -74,12 +77,53 @@ export class UrlService {
       throw new NotFoundError("Short URL not found");
     }
 
-    await this.urlCache.setUrlMapping(shortUrl, url.originalUrl);
+    await this.warmCache(shortUrl, url.originalUrl);
     return { originalUrl: url.originalUrl, shortUrl: url.shortUrl };
   }
 
   /** Counts exactly one click for a redirect. */
   async recordClick(shortUrl: string): Promise<void> {
     await this.urlStore.incrementClicks(shortUrl);
+  }
+
+  /**
+   * Next unused code from the counter, skipping reserved route names.
+   * The counter is the one hard Redis dependency: without it we can't
+   * guarantee unique codes, so creation fails with a retryable 503.
+   */
+  private async allocateShortCode(): Promise<string> {
+    for (;;) {
+      let id: number;
+      try {
+        id = await this.urlCache.getNextId();
+      } catch (error) {
+        logger.error("Short code allocation failed", { message: errorMessage(error) });
+        throw new ServiceUnavailableError("Link creation is temporarily unavailable");
+      }
+      const code = toBase62(id);
+      if (!RESERVED_SHORT_CODES.has(code)) return code;
+    }
+  }
+
+  /** Cache reads are best-effort: if Redis is down, fall through to MongoDB. */
+  private async readCache(shortUrl: string): Promise<string | null> {
+    try {
+      return await this.urlCache.getUrlMapping(shortUrl);
+    } catch (error) {
+      logger.warn("Cache read failed, falling back to database", {
+        shortUrl,
+        message: errorMessage(error),
+      });
+      return null;
+    }
+  }
+
+  /** Cache writes are best-effort: MongoDB is the source of truth. */
+  private async warmCache(shortUrl: string, originalUrl: string): Promise<void> {
+    try {
+      await this.urlCache.setUrlMapping(shortUrl, originalUrl);
+    } catch (error) {
+      logger.warn("Cache write failed", { shortUrl, message: errorMessage(error) });
+    }
   }
 }

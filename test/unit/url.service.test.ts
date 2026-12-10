@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { NotFoundError } from "../../src/utils/errors/app.error.js";
+import { NotFoundError, ServiceUnavailableError } from "../../src/utils/errors/app.error.js";
+import { fromBase62 } from "../../src/utils/base62.js";
 import { createInMemoryService, TEST_BASE_URL } from "../fakes/in-memory.js";
 
 describe("UrlService", () => {
@@ -78,4 +79,61 @@ describe("UrlService", () => {
       expect(ctx.store.clicksOf(shortUrl)).toBe(2);
     });
   });
+});
+
+describe("UrlService resilience", () => {
+  let ctx: ReturnType<typeof createInMemoryService>;
+
+  beforeEach(() => {
+    ctx = createInMemoryService();
+  });
+
+  it("falls back to the store when the cache read fails", async () => {
+    const { shortUrl } = await ctx.service.createShortUrl("https://example.com");
+    vi.spyOn(ctx.cache, "getUrlMapping").mockRejectedValue(new Error("redis down"));
+
+    await expect(ctx.service.getOriginalUrl(shortUrl)).resolves.toEqual({
+      originalUrl: "https://example.com",
+      shortUrl,
+    });
+  });
+
+  it("still resolves when refilling the cache fails", async () => {
+    const { shortUrl } = await ctx.service.createShortUrl("https://example.com");
+    ctx.cache.mappings.clear();
+    vi.spyOn(ctx.cache, "setUrlMapping").mockRejectedValue(new Error("redis down"));
+
+    await expect(ctx.service.getOriginalUrl(shortUrl)).resolves.toMatchObject({
+      originalUrl: "https://example.com",
+    });
+  });
+
+  it("still creates the link when warming the cache fails", async () => {
+    vi.spyOn(ctx.cache, "setUrlMapping").mockRejectedValue(new Error("redis down"));
+
+    const { shortUrl } = await ctx.service.createShortUrl("https://example.com");
+
+    expect(ctx.store.records.has(shortUrl)).toBe(true);
+  });
+
+  it("fails creation with a retryable 503 when the counter is unavailable", async () => {
+    vi.spyOn(ctx.cache, "getNextId").mockRejectedValue(new Error("redis down"));
+
+    const error = await ctx.service.createShortUrl("https://example.com").catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(ServiceUnavailableError);
+    expect(ctx.store.records.size).toBe(0);
+  });
+
+  it.each(["health", "ready", "metrics"])(
+    "skips the reserved code %s and uses the next id",
+    async (reserved) => {
+      ctx.cache.counter = fromBase62(reserved) - 1;
+
+      const { shortUrl } = await ctx.service.createShortUrl("https://example.com");
+
+      expect(shortUrl).not.toBe(reserved);
+      expect(fromBase62(shortUrl)).toBe(fromBase62(reserved) + 1);
+    },
+  );
 });

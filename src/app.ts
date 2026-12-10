@@ -5,10 +5,12 @@ import { appErrorHandler, genericErrorHandler } from "./middlewares/error.middle
 import { attachCorrelationIdMiddleware } from "./middlewares/correlation.middleware.js";
 import { createTrpcRouter } from "./routers/trpc/index.js";
 import { createRedirectHandler } from "./controllers/url.controller.js";
+import { createHealthRouter, type HealthDependencies } from "./controllers/health.controller.js";
 import type { UrlService } from "./services/url.service.js";
 
 export interface AppDependencies {
   urlService: UrlService;
+  health: HealthDependencies;
 }
 
 /**
@@ -16,8 +18,11 @@ export interface AppDependencies {
  * server.ts wires real dependencies; tests pass in-memory ones and drive
  * the app with Supertest.
  */
-export function createApp({ urlService }: AppDependencies): Express {
+export function createApp({ urlService, health }: AppDependencies): Express {
   const app = express();
+
+  // Probes go first: no body parsing or correlation IDs needed.
+  app.use(createHealthRouter(health));
 
   app.use(express.json());
   app.use(express.urlencoded({ extended: true }));
