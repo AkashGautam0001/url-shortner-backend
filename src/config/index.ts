@@ -13,7 +13,7 @@ type ServerConfig = {
 };
 
 export function loadEnv() {
-  dotenv.config();
+  dotenv.config({ quiet: true });
   logger.info("Environment variables loaded");
 }
 

@@ -1,4 +1,4 @@
-import { NextFunction, Request, Response } from "express";
+import type { NextFunction, Request, Response } from "express";
 import { AppError } from "../utils/errors/app.error.js";
 import logger from "../config/logger.config.js";
 
@@ -6,12 +6,7 @@ import logger from "../config/logger.config.js";
  * Handles expected errors (AppError subclasses) and passes everything
  * else on to genericErrorHandler.
  */
-export const appErrorHandler = (
-  err: unknown,
-  _req: Request,
-  res: Response,
-  next: NextFunction,
-) => {
+export const appErrorHandler = (err: unknown, _req: Request, res: Response, next: NextFunction) => {
   if (!(err instanceof AppError)) return next(err);
   if (res.headersSent) return next(err);
 

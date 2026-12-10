@@ -8,7 +8,5 @@ export const asyncLocalStorage = new AsyncLocalStorage<AsyncLocalStorageType>();
 
 export const getCorreclationId = () => {
   const asyncStore = asyncLocalStorage.getStore();
-  return (
-    asyncStore?.correlationId || "Unknown-error-while-creating-correlation-id"
-  );
+  return asyncStore?.correlationId || "Unknown-error-while-creating-correlation-id";
 };

@@ -1,20 +1,8 @@
-import { Url, IUrl } from "../models/url.model.js";
+import { Url, type IUrl } from "../models/url.model.js";
+import type { ResolvedUrl, UrlRecord, UrlStore } from "../services/url.service.js";
 
-export interface CreateUrl {
-  originalUrl: string;
-  shortUrl: string;
-}
-
-export interface UrlStats {
-  id: string;
-  originalUrl: string;
-  shortUrl: string;
-  clicks: number;
-  createdAt: Date;
-  updatedAt: Date;
-}
-
-const toStats = (url: IUrl): UrlStats => ({
+/** Maps a Mongoose document to a plain record so Mongoose never leaks upward. */
+const toRecord = (url: IUrl): UrlRecord => ({
   id: url._id?.toString() || "",
   originalUrl: url.originalUrl,
   shortUrl: url.shortUrl,
@@ -23,30 +11,27 @@ const toStats = (url: IUrl): UrlStats => ({
   updatedAt: url.updatedAt,
 });
 
-export class UrlRepository {
-  async create(data: CreateUrl): Promise<IUrl> {
-    const url = new Url(data);
-    return await url.save();
+export class UrlRepository implements UrlStore {
+  async create(data: { originalUrl: string; shortUrl: string }): Promise<UrlRecord> {
+    const url = await new Url(data).save();
+    return toRecord(url);
   }
 
   /** Minimal projection for the hot redirect path. */
-  async findByShortUrl(
-    shortUrl: string,
-  ): Promise<Pick<IUrl, "originalUrl" | "shortUrl"> | null> {
+  async findByShortUrl(shortUrl: string): Promise<ResolvedUrl | null> {
     return Url.findOne({ shortUrl })
       .select({ _id: 0, originalUrl: 1, shortUrl: 1 })
-      .lean<Pick<IUrl, "originalUrl" | "shortUrl">>();
+      .lean<ResolvedUrl>();
   }
 
-  async findStatsByShortUrl(shortUrl: string): Promise<UrlStats | null> {
+  async findStatsByShortUrl(shortUrl: string): Promise<UrlRecord | null> {
     const url = await Url.findOne({ shortUrl });
-    return url ? toStats(url) : null;
+    return url ? toRecord(url) : null;
   }
 
-  // TODO(commit 7): replace with cursor pagination.
-  async findAll(): Promise<UrlStats[]> {
+  async findAll(): Promise<UrlRecord[]> {
     const urls = await Url.find().sort({ createdAt: -1 });
-    return urls.map(toStats);
+    return urls.map(toRecord);
   }
 
   /** Atomic $inc; updateOne avoids returning the document we don't need. */

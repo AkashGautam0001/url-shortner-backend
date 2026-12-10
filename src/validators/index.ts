@@ -1,5 +1,5 @@
-import { NextFunction, Request, Response } from "express";
-import { ZodError, ZodType } from "zod";
+import type { NextFunction, Request, Response } from "express";
+import type { ZodError, ZodType } from "zod";
 
 /** Client-safe summary of validation problems: field path + message only. */
 const formatIssues = (error: ZodError) =>

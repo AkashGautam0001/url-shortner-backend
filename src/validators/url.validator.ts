@@ -11,9 +11,7 @@ export const MAX_URL_LENGTH = 2048;
  */
 export const SHORT_CODE_REGEX = /^[0-9a-zA-Z]{1,16}$/;
 
-export const shortCodeSchema = z
-  .string()
-  .regex(SHORT_CODE_REGEX, "Invalid short code");
+export const shortCodeSchema = z.string().regex(SHORT_CODE_REGEX, "Invalid short code");
 
 const ownHostname = new URL(serverConfig.BASE_URL).hostname.toLowerCase();
 
@@ -31,6 +29,9 @@ export const originalUrlSchema = z
   .max(MAX_URL_LENGTH, `URL must be at most ${MAX_URL_LENGTH} characters`)
   .pipe(z.url({ protocol: /^https?$/, message: "Must be a valid http(s) URL" }))
   .superRefine((value, ctx) => {
+    // Zod still runs refinements after the url() check above fails, so
+    // guard against unparseable input instead of letting new URL() throw.
+    if (!URL.canParse(value)) return;
     const url = new URL(value);
 
     if (url.username || url.password) {
