@@ -11,8 +11,12 @@ import {
   redisClient,
 } from "../../src/config/redis.js";
 import { Url } from "../../src/models/url.model.js";
+import { AbuseReport, BlockedDomain } from "../../src/models/moderation.model.js";
 import { CacheRepository } from "../../src/repositories/cache.repository.js";
+import { ModerationRepository } from "../../src/repositories/moderation.repository.js";
 import { UrlRepository } from "../../src/repositories/url.repository.js";
+import { ModerationService } from "../../src/services/moderation.service.js";
+import { UrlSafetyService } from "../../src/services/safety.service.js";
 import { UrlService } from "../../src/services/url.service.js";
 
 /**
@@ -21,21 +25,35 @@ import { UrlService } from "../../src/services/url.service.js";
  */
 
 /** Same wiring as server.ts. Built after Redis connects (the rate-limit store needs it). */
-const buildApp = (rateLimits: SecurityOptions["rateLimits"]) =>
-  createApp({
-    urlService: new UrlService(new UrlRepository(), new CacheRepository()),
+const ADMIN_TOKEN = "integration-admin-token-0123456789abcdef";
+
+const buildApp = (rateLimits: SecurityOptions["rateLimits"], trustProxy = 0) => {
+  const cache = new CacheRepository();
+  const moderationRepository = new ModerationRepository();
+  return createApp({
+    urlService: new UrlService(
+      new UrlRepository(),
+      cache,
+      new UrlSafetyService(moderationRepository, null),
+    ),
+    moderation: new ModerationService(moderationRepository, cache, null, {
+      reportsToFlag: 2,
+      ipHashSecret: "integration-ip-hash-secret",
+    }),
+    adminToken: ADMIN_TOKEN,
     health: {
       checks: { mongodb: pingDB },
       optionalChecks: { redis: pingRedis },
       isShuttingDown: () => false,
     },
     security: {
-      trustProxy: 0,
+      trustProxy,
       corsOrigins: [],
       rateLimits,
       rateLimitStore: createRedisRateLimitStore,
     },
   });
+};
 
 let app: Express;
 
@@ -51,7 +69,7 @@ describe("URL flow (MongoDB + Redis)", () => {
   beforeAll(async () => {
     await connectDB();
     await initRedis();
-    await Url.syncIndexes();
+    await Promise.all([Url.syncIndexes(), BlockedDomain.syncIndexes(), AbuseReport.syncIndexes()]);
     app = buildApp({ createPerMinute: 1_000, apiPerMinute: 1_000, redirectPerMinute: 1_000 });
   });
 
@@ -61,7 +79,11 @@ describe("URL flow (MongoDB + Redis)", () => {
   });
 
   beforeEach(async () => {
-    await Url.deleteMany({});
+    await Promise.all([
+      Url.deleteMany({}),
+      BlockedDomain.deleteMany({}),
+      AbuseReport.deleteMany({}),
+    ]);
     await redisClient.flushDb();
   });
 
@@ -71,7 +93,10 @@ describe("URL flow (MongoDB + Redis)", () => {
     const doc = await Url.findOne({ shortUrl }).lean();
     expect(doc).toMatchObject({ originalUrl: "https://example.com/landing", clicks: 0 });
 
-    expect(await redisClient.get(`url:${shortUrl}`)).toBe("https://example.com/landing");
+    expect(JSON.parse((await redisClient.get(`url:${shortUrl}`))!)).toEqual({
+      u: "https://example.com/landing",
+      s: "active",
+    });
     const ttl = await redisClient.ttl(`url:${shortUrl}`);
     expect(ttl).toBeGreaterThan(86_000);
     expect(ttl).toBeLessThanOrEqual(86_400);
@@ -92,7 +117,7 @@ describe("URL flow (MongoDB + Redis)", () => {
 
     expect(res.status).toBe(302);
     expect(res.headers.location).toBe("https://example.com/landing");
-    expect(await redisClient.get(`url:${shortUrl}`)).toBe("https://example.com/landing");
+    expect(await redisClient.exists(`url:${shortUrl}`)).toBe(1);
   });
 
   it("stores exactly one click per redirect and none per lookup", async () => {
@@ -153,6 +178,86 @@ describe("URL flow (MongoDB + Redis)", () => {
       } finally {
         await initRedis();
       }
+    });
+  });
+
+  describe("trust and safety", () => {
+    const admin = (procedure: string, input: unknown) =>
+      request(app)
+        .post(`/trpc/admin.${procedure}`)
+        .set("Authorization", `Bearer ${ADMIN_TOKEN}`)
+        .send(input as object);
+
+    it("stores the reversed domain so subdomain blocks are an index prefix scan", async () => {
+      const { shortUrl } = await createLink("https://WWW.Example.com./page");
+      const doc = await Url.findOne({ shortUrl }).lean();
+      expect(doc).toMatchObject({ domain: "www.example.com", domainKey: "com.example.www" });
+    });
+
+    it("blocking a domain blocks existing links on it and its subdomains, but not look-alikes", async () => {
+      const apex = await createLink("https://example.com/a");
+      const sub = await createLink("https://mail.example.com/b");
+      const lookalike = await createLink("https://notexample.com/c");
+      await request(app).get(`/${sub.shortUrl}`).expect(302); // cached as active
+
+      const res = await admin("blockDomain", { domain: "example.com", reason: "phishing kit" });
+      expect(res.status).toBe(200);
+      expect(res.body.result.data).toEqual({ domain: "example.com", blockedLinks: 2 });
+
+      // Cache was evicted: the next redirect sees the new status, not a stale 302.
+      const blocked = await request(app).get(`/${sub.shortUrl}`);
+      expect(blocked.status).toBe(410);
+      expect(blocked.body.code).toBe("LINK_BLOCKED");
+      expect(blocked.headers.location).toBeUndefined();
+      await request(app).get(`/${apex.shortUrl}`).expect(410);
+      await request(app).get(`/${lookalike.shortUrl}`).expect(302);
+
+      const create = await request(app)
+        .post("/trpc/url.create")
+        .send({ originalUrl: "https://login.example.com/" });
+      expect(create.status).toBe(400);
+      expect(create.body.error.message).toContain("Domain example.com is blocked: phishing kit");
+    });
+
+    it("counts one report per reporter and flags the link at the threshold", async () => {
+      const proxied = buildApp(
+        { createPerMinute: 1_000, apiPerMinute: 1_000, redirectPerMinute: 1_000 },
+        1,
+      );
+      const { shortUrl } = await createLink("https://example.com/promo");
+      const report = (ip: string) =>
+        request(proxied)
+          .post("/trpc/url.report")
+          .set("X-Forwarded-For", ip)
+          .send({ shortUrl, reason: "spam" });
+
+      await report("203.0.113.1").expect(200);
+      await report("203.0.113.1").expect(200);
+      expect(await AbuseReport.countDocuments({ shortUrl })).toBe(1);
+      expect((await Url.findOne({ shortUrl }).lean())?.status).toBe("active");
+
+      await report("203.0.113.2").expect(200);
+      const doc = await Url.findOne({ shortUrl }).lean();
+      expect(doc?.status).toBe("flagged");
+      expect(doc?.statusReason).toBe("Reported by 2 users, pending review");
+
+      // No raw IPs are stored.
+      const stored = await AbuseReport.find({ shortUrl }).lean();
+      expect(JSON.stringify(stored)).not.toContain("203.0.113");
+
+      const warning = await request(app).get(`/${shortUrl}`);
+      expect(warning.status).toBe(200);
+      expect(warning.headers["content-security-policy"]).toContain("default-src 'none'");
+      await request(app).get(`/${shortUrl}?confirm=1`).expect(302);
+    });
+
+    it("reads cache entries written before link statuses existed", async () => {
+      const { shortUrl } = await createLink("https://example.com/landing");
+      await redisClient.set(`url:${shortUrl}`, "https://example.com/legacy");
+
+      const res = await request(app).get(`/${shortUrl}`);
+      expect(res.status).toBe(302);
+      expect(res.headers.location).toBe("https://example.com/legacy");
     });
   });
 

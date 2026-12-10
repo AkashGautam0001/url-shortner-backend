@@ -6,16 +6,23 @@
  * layers rely on to tell "expected" errors from real bugs.
  */
 export class AppError extends Error {
+  /** Code used when this error crosses the tRPC boundary (defaults to `code`). */
+  public readonly trpcCode: AppErrorCode;
+
   constructor(
     message: string,
     public readonly statusCode: number,
-    public readonly code: AppErrorCode,
+    /** Machine-readable code in REST responses, e.g. "NOT_FOUND" or "UNSAFE_URL". */
+    public readonly code: string,
+    trpcCode?: AppErrorCode,
   ) {
     super(message);
     this.name = new.target.name;
+    this.trpcCode = trpcCode ?? (code as AppErrorCode);
   }
 }
 
+/** Codes tRPC understands; each maps to an HTTP status on the tRPC side. */
 export type AppErrorCode =
   | "BAD_REQUEST"
   | "UNAUTHORIZED"
@@ -79,5 +86,19 @@ export class NotImplementedError extends AppError {
 export class ServiceUnavailableError extends AppError {
   constructor(message = "Service temporarily unavailable") {
     super(message, 503, "SERVICE_UNAVAILABLE");
+  }
+}
+
+/** The destination failed a safety check (blocklist, Safe Browsing, internal host, ...). */
+export class UnsafeUrlError extends AppError {
+  constructor(public readonly reasons: string[]) {
+    super(`This URL can't be shortened: ${reasons.join("; ")}`, 400, "UNSAFE_URL", "BAD_REQUEST");
+  }
+}
+
+/** The link exists but was disabled for abuse. 410: it's gone on purpose, don't retry. */
+export class LinkBlockedError extends AppError {
+  constructor(message = "This link has been disabled because it violates our policy") {
+    super(message, 410, "LINK_BLOCKED", "FORBIDDEN");
   }
 }

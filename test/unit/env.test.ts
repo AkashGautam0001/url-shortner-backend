@@ -30,6 +30,11 @@ describe("parseEnv", () => {
       RATE_LIMIT_CREATE_PER_MINUTE: 10,
       RATE_LIMIT_API_PER_MINUTE: 120,
       RATE_LIMIT_REDIRECT_PER_MINUTE: 300,
+      SAFE_BROWSING_API_KEY: undefined,
+      ADMIN_API_TOKEN: undefined,
+      IP_HASH_SECRET: "development-only-ip-hash-secret",
+      REPORTS_TO_FLAG: 3,
+      RESCAN_INTERVAL_MS: 900_000,
     });
   });
 
@@ -79,12 +84,13 @@ describe("parseEnv", () => {
   });
 
   describe("in production", () => {
-    it("requires MONGO_URI, REDIS_PASSWORD and BASE_URL to be set explicitly", () => {
+    it("requires MONGO_URI, REDIS_PASSWORD, BASE_URL and IP_HASH_SECRET to be set explicitly", () => {
       const error = parseError({ NODE_ENV: "production" });
       expect(error.problems).toEqual([
         "MONGO_URI: Required in production",
         "REDIS_PASSWORD: Required in production",
         "BASE_URL: Required in production",
+        "IP_HASH_SECRET: Required in production",
       ]);
     });
 
@@ -94,6 +100,7 @@ describe("parseEnv", () => {
         MONGO_URI: "mongodb+srv://cluster0.example.net/prod",
         REDIS_PASSWORD: "secret",
         BASE_URL: "https://sho.rt",
+        IP_HASH_SECRET: "a-long-random-production-secret",
       });
       expect(config.NODE_ENV).toBe("production");
     });
@@ -119,6 +126,15 @@ describe("parseEnv", () => {
     it("accepts a proxy hop count and rejects nonsense", () => {
       expect(parseEnv({ TRUST_PROXY: "1" }).TRUST_PROXY).toBe(1);
       expect(parseError({ TRUST_PROXY: "true" }).problems[0]).toMatch(/^TRUST_PROXY/);
+    });
+
+    it("requires a long admin token so it can't be brute-forced", () => {
+      expect(parseError({ ADMIN_API_TOKEN: "short" }).problems[0]).toMatch(/^ADMIN_API_TOKEN/);
+      expect(parseEnv({ ADMIN_API_TOKEN: "x".repeat(32) }).ADMIN_API_TOKEN).toHaveLength(32);
+    });
+
+    it("allows disabling the re-scan job with 0", () => {
+      expect(parseEnv({ RESCAN_INTERVAL_MS: "0" }).RESCAN_INTERVAL_MS).toBe(0);
     });
 
     it("rejects a zero rate limit", () => {

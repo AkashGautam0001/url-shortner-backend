@@ -1,17 +1,42 @@
 import type { SecurityOptions } from "../../src/app.js";
+import type { ReportReason, ReportStatus } from "../../src/models/moderation.model.js";
+import type { ThreatChecker } from "../../src/safety/safe-browsing.js";
+import { domainSuffixes } from "../../src/safety/url-analysis.js";
+import {
+  ModerationService,
+  type AbuseReportRecord,
+  type ModerationStore,
+  type ScanCandidate,
+} from "../../src/services/moderation.service.js";
+import {
+  UrlSafetyService,
+  type DomainBlocklist,
+  type LinkStatus,
+} from "../../src/services/safety.service.js";
 import { UrlService } from "../../src/services/url.service.js";
-import type { ResolvedUrl, UrlCache, UrlRecord, UrlStore } from "../../src/services/url.service.js";
+import type {
+  NewUrl,
+  ResolvedUrl,
+  UrlCache,
+  UrlRecord,
+  UrlStore,
+} from "../../src/services/url.service.js";
+
+export interface StoredLink extends UrlRecord {
+  domain: string;
+  lastScannedAt?: Date;
+}
 
 /** In-memory UrlStore: behaves like MongoDB for the operations the service uses. */
 export class InMemoryUrlStore implements UrlStore {
-  readonly records = new Map<string, UrlRecord>();
+  readonly records = new Map<string, StoredLink>();
 
-  async create(data: { originalUrl: string; shortUrl: string }): Promise<UrlRecord> {
+  async create(data: NewUrl): Promise<UrlRecord> {
     if (this.records.has(data.shortUrl)) {
       throw new Error(`E11000 duplicate key error: shortUrl "${data.shortUrl}"`);
     }
     const now = new Date();
-    const record: UrlRecord = {
+    const record: StoredLink = {
       id: String(this.records.size + 1),
       ...data,
       clicks: 0,
@@ -24,7 +49,14 @@ export class InMemoryUrlStore implements UrlStore {
 
   async findByShortUrl(shortUrl: string): Promise<ResolvedUrl | null> {
     const record = this.records.get(shortUrl);
-    return record ? { originalUrl: record.originalUrl, shortUrl: record.shortUrl } : null;
+    if (!record) return null;
+    const link: ResolvedUrl = {
+      originalUrl: record.originalUrl,
+      shortUrl: record.shortUrl,
+      status: record.status,
+    };
+    if (record.statusReason) link.statusReason = record.statusReason;
+    return link;
   }
 
   async incrementClicks(shortUrl: string): Promise<void> {
@@ -35,35 +67,185 @@ export class InMemoryUrlStore implements UrlStore {
   clicksOf(shortUrl: string): number {
     return this.records.get(shortUrl)?.clicks ?? 0;
   }
+
+  statusOf(shortUrl: string): LinkStatus | undefined {
+    return this.records.get(shortUrl)?.status;
+  }
 }
 
 /** In-memory UrlCache: an INCR counter plus a key/value map. */
 export class InMemoryUrlCache implements UrlCache {
   /** Last id handed out; set it to make the next id predictable. */
   counter = 0;
-  readonly mappings = new Map<string, string>();
+  readonly mappings = new Map<string, ResolvedUrl>();
 
   async getNextId(): Promise<number> {
     this.counter += 1;
     return this.counter;
   }
 
-  async getUrlMapping(shortUrl: string): Promise<string | null> {
-    return this.mappings.get(shortUrl) ?? null;
+  async getUrlMapping(shortUrl: string): Promise<ResolvedUrl | null> {
+    const link = this.mappings.get(shortUrl);
+    return link ? { ...link } : null;
   }
 
-  async setUrlMapping(shortUrl: string, originalUrl: string): Promise<void> {
-    this.mappings.set(shortUrl, originalUrl);
+  async setUrlMapping(link: ResolvedUrl): Promise<void> {
+    this.mappings.set(link.shortUrl, { ...link });
+  }
+
+  async deleteUrlMapping(shortUrl: string): Promise<void> {
+    this.mappings.delete(shortUrl);
+  }
+}
+
+interface StoredReport extends AbuseReportRecord {
+  reporterHash: string;
+}
+
+/**
+ * In-memory moderation store. Shares the link records with InMemoryUrlStore,
+ * as both repositories share one collection in production.
+ */
+export class InMemoryModerationStore implements ModerationStore, DomainBlocklist {
+  readonly blockedDomains = new Map<string, string>();
+  readonly reports: StoredReport[] = [];
+
+  constructor(private readonly links: Map<string, StoredLink>) {}
+
+  async findBlocked(suffixes: string[]) {
+    for (const domain of suffixes) {
+      const reason = this.blockedDomains.get(domain);
+      if (reason !== undefined) return { domain, reason };
+    }
+    return null;
+  }
+
+  async addBlockedDomain(domain: string, reason: string): Promise<void> {
+    this.blockedDomains.set(domain, reason);
+  }
+
+  async removeBlockedDomain(domain: string): Promise<boolean> {
+    return this.blockedDomains.delete(domain);
+  }
+
+  async blockLinksOnDomain(domain: string, reason: string): Promise<string[]> {
+    const codes: string[] = [];
+    for (const link of this.links.values()) {
+      if (link.status === "blocked") continue;
+      if (domainSuffixes(link.domain).includes(domain)) {
+        link.status = "blocked";
+        link.statusReason = reason;
+        codes.push(link.shortUrl);
+      }
+    }
+    return codes;
+  }
+
+  async findLinkStatus(shortUrl: string): Promise<LinkStatus | null> {
+    return this.links.get(shortUrl)?.status ?? null;
+  }
+
+  async setLinkStatus(shortUrl: string, status: LinkStatus, reason?: string): Promise<boolean> {
+    const link = this.links.get(shortUrl);
+    if (!link) return false;
+    link.status = status;
+    link.statusReason = reason;
+    return true;
+  }
+
+  async findLinksDueForScan(scannedBefore: Date, limit: number): Promise<ScanCandidate[]> {
+    return [...this.links.values()]
+      .filter((link) => link.status !== "blocked")
+      .filter((link) => !link.lastScannedAt || link.lastScannedAt < scannedBefore)
+      .sort((a, b) => (a.lastScannedAt?.getTime() ?? 0) - (b.lastScannedAt?.getTime() ?? 0))
+      .slice(0, limit)
+      .map(({ shortUrl, originalUrl }) => ({ shortUrl, originalUrl }));
+  }
+
+  async markScanned(shortUrls: string[], at: Date): Promise<void> {
+    for (const code of shortUrls) {
+      const link = this.links.get(code);
+      if (link) link.lastScannedAt = at;
+    }
+  }
+
+  async addReport(report: {
+    shortUrl: string;
+    reason: ReportReason;
+    details?: string;
+    reporterHash: string;
+  }): Promise<boolean> {
+    const duplicate = this.reports.some(
+      (r) => r.shortUrl === report.shortUrl && r.reporterHash === report.reporterHash,
+    );
+    if (duplicate) return false;
+    this.reports.push({
+      id: String(this.reports.length + 1),
+      ...report,
+      status: "open",
+      createdAt: new Date(),
+    });
+    return true;
+  }
+
+  async countReporters(shortUrl: string): Promise<number> {
+    return this.reports.filter((r) => r.shortUrl === shortUrl && r.status === "open").length;
+  }
+
+  async listReports(status: ReportStatus, limit: number): Promise<AbuseReportRecord[]> {
+    return this.reports
+      .filter((r) => r.status === status)
+      .slice(0, limit)
+      .map(({ reporterHash: _hash, ...report }) => report);
+  }
+
+  async resolveReports(shortUrl: string): Promise<number> {
+    let resolved = 0;
+    for (const report of this.reports) {
+      if (report.shortUrl === shortUrl && report.status === "open") {
+        report.status = "resolved";
+        resolved++;
+      }
+    }
+    return resolved;
+  }
+}
+
+/** ThreatChecker that reports the configured URLs as threats, or fails on demand. */
+export class FakeThreatChecker implements ThreatChecker {
+  readonly threats = new Map<string, string[]>();
+  calls: string[][] = [];
+  failWith: Error | null = null;
+
+  async check(urls: string[]): Promise<Map<string, string[]>> {
+    this.calls.push(urls);
+    if (this.failWith) throw this.failWith;
+    const result = new Map<string, string[]>();
+    for (const url of urls) {
+      const found = this.threats.get(url);
+      if (found) result.set(url, found);
+    }
+    return result;
   }
 }
 
 export const TEST_BASE_URL = "https://sho.rt";
+export const TEST_IP_HASH_SECRET = "test-ip-hash-secret-0123456789";
 
-export function createInMemoryService() {
+export function createInMemoryService(
+  options: { threatChecker?: ThreatChecker | null; reportsToFlag?: number } = {},
+) {
   const store = new InMemoryUrlStore();
   const cache = new InMemoryUrlCache();
-  const service = new UrlService(store, cache, TEST_BASE_URL);
-  return { store, cache, service };
+  const moderationStore = new InMemoryModerationStore(store.records);
+  const threatChecker = options.threatChecker ?? null;
+  const safety = new UrlSafetyService(moderationStore, threatChecker);
+  const service = new UrlService(store, cache, safety, TEST_BASE_URL);
+  const moderation = new ModerationService(moderationStore, cache, threatChecker, {
+    reportsToFlag: options.reportsToFlag ?? 3,
+    ipHashSecret: TEST_IP_HASH_SECRET,
+  });
+  return { store, cache, moderationStore, safety, service, moderation };
 }
 
 /** Health dependencies where every check passes and no shutdown is in progress. */

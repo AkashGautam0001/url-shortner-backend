@@ -25,18 +25,23 @@ describe("UrlService", () => {
       const { shortUrl } = await ctx.service.createShortUrl("https://example.com");
 
       expect(ctx.store.records.get(shortUrl)?.originalUrl).toBe("https://example.com");
-      expect(ctx.cache.mappings.get(shortUrl)).toBe("https://example.com");
+      expect(ctx.cache.mappings.get(shortUrl)?.originalUrl).toBe("https://example.com");
     });
   });
 
   describe("getOriginalUrl", () => {
     it("serves a cache hit without querying the store", async () => {
-      ctx.cache.mappings.set("abc", "https://cached.example");
+      ctx.cache.mappings.set("abc", {
+        originalUrl: "https://cached.example",
+        shortUrl: "abc",
+        status: "active",
+      });
       const findSpy = vi.spyOn(ctx.store, "findByShortUrl");
 
       await expect(ctx.service.getOriginalUrl("abc")).resolves.toEqual({
         originalUrl: "https://cached.example",
         shortUrl: "abc",
+        status: "active",
       });
       expect(findSpy).not.toHaveBeenCalled();
     });
@@ -48,8 +53,9 @@ describe("UrlService", () => {
       await expect(ctx.service.getOriginalUrl(shortUrl)).resolves.toEqual({
         originalUrl: "https://example.com",
         shortUrl,
+        status: "active",
       });
-      expect(ctx.cache.mappings.get(shortUrl)).toBe("https://example.com");
+      expect(ctx.cache.mappings.get(shortUrl)?.originalUrl).toBe("https://example.com");
     });
 
     it("throws NotFoundError for an unknown code", async () => {
@@ -95,6 +101,7 @@ describe("UrlService resilience", () => {
     await expect(ctx.service.getOriginalUrl(shortUrl)).resolves.toEqual({
       originalUrl: "https://example.com",
       shortUrl,
+      status: "active",
     });
   });
 

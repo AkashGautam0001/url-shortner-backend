@@ -5,7 +5,12 @@ import z from "zod";
  * explicitly in production, so a missing variable can never silently
  * point production at localhost or an unauthenticated Redis.
  */
-const REQUIRED_IN_PRODUCTION = ["MONGO_URI", "REDIS_PASSWORD", "BASE_URL"] as const;
+const REQUIRED_IN_PRODUCTION = [
+  "MONGO_URI",
+  "REDIS_PASSWORD",
+  "BASE_URL",
+  "IP_HASH_SECRET",
+] as const;
 
 const port = z.coerce.number().int().min(1).max(65_535);
 const milliseconds = z.coerce.number().int().min(0).max(120_000);
@@ -75,6 +80,17 @@ const envSchema = z.object({
   RATE_LIMIT_CREATE_PER_MINUTE: perMinute.default(10),
   RATE_LIMIT_API_PER_MINUTE: perMinute.default(120),
   RATE_LIMIT_REDIRECT_PER_MINUTE: perMinute.default(300),
+
+  /** Google Safe Browsing API key. Unset = reputation checks and re-scans are skipped. */
+  SAFE_BROWSING_API_KEY: z.string().min(10).optional(),
+  /** Bearer token for admin.* procedures. Unset = admin API disabled. */
+  ADMIN_API_TOKEN: z.string().min(32, "Must be at least 32 characters").optional(),
+  /** Key for hashing reporter IPs (HMAC), so abuse reports never store raw IPs. */
+  IP_HASH_SECRET: z.string().min(16).default("development-only-ip-hash-secret"),
+  /** Distinct reporters that auto-flag a link for review. */
+  REPORTS_TO_FLAG: z.coerce.number().int().min(1).max(1_000).default(3),
+  /** How often the reputation re-scan job runs. 0 disables it. */
+  RESCAN_INTERVAL_MS: z.coerce.number().int().min(0).max(86_400_000).default(900_000),
 });
 
 export type ServerConfig = z.infer<typeof envSchema>;

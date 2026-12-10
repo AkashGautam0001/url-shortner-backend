@@ -7,6 +7,7 @@ const buildApp = (security: Partial<SecurityOptions> = {}) => {
   const ctx = createInMemoryService();
   const app = createApp({
     urlService: ctx.service,
+    moderation: ctx.moderation,
     health: healthyDeps(),
     security: testSecurity(security),
   });

@@ -1,5 +1,5 @@
-import { Url, type IUrl } from "../models/url.model.js";
-import type { ResolvedUrl, UrlRecord, UrlStore } from "../services/url.service.js";
+import { toDomainKey, Url, type IUrl } from "../models/url.model.js";
+import type { NewUrl, ResolvedUrl, UrlRecord, UrlStore } from "../services/url.service.js";
 
 /** Maps a Mongoose document to a plain record so Mongoose never leaks upward. */
 const toRecord = (url: IUrl): UrlRecord => ({
@@ -7,21 +7,26 @@ const toRecord = (url: IUrl): UrlRecord => ({
   originalUrl: url.originalUrl,
   shortUrl: url.shortUrl,
   clicks: url.clicks,
+  status: url.status ?? "active",
+  statusReason: url.statusReason,
   createdAt: url.createdAt,
   updatedAt: url.updatedAt,
 });
 
 export class UrlRepository implements UrlStore {
-  async create(data: { originalUrl: string; shortUrl: string }): Promise<UrlRecord> {
-    const url = await new Url(data).save();
+  async create(data: NewUrl): Promise<UrlRecord> {
+    const url = await new Url({ ...data, domainKey: toDomainKey(data.domain) }).save();
     return toRecord(url);
   }
 
   /** Minimal projection for the hot redirect path. */
   async findByShortUrl(shortUrl: string): Promise<ResolvedUrl | null> {
-    return Url.findOne({ shortUrl })
-      .select({ _id: 0, originalUrl: 1, shortUrl: 1 })
-      .lean<ResolvedUrl>();
+    const link = await Url.findOne({ shortUrl })
+      .select({ _id: 0, originalUrl: 1, shortUrl: 1, status: 1, statusReason: 1 })
+      .lean<Partial<ResolvedUrl> & Pick<ResolvedUrl, "originalUrl" | "shortUrl">>();
+    if (!link) return null;
+    // Links created before statuses existed have no field: they are active.
+    return { ...link, status: link.status ?? "active" };
   }
 
   async findStatsByShortUrl(shortUrl: string): Promise<UrlRecord | null> {

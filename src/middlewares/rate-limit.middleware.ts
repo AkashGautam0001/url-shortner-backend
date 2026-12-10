@@ -14,6 +14,8 @@ export type RateLimitStoreFactory = (prefix: string) => Store;
 export interface RateLimiters {
   /** url.create: the expensive, spam-prone operation. */
   create: RequestHandler;
+  /** url.report: same budget size as create, counted separately. */
+  report: RequestHandler;
   /** Everything under /trpc and /api. */
   api: RequestHandler;
   /** GET /:shortCode, which also slows down enumeration of codes. */
@@ -67,6 +69,7 @@ export function createRateLimiters(
 
   return {
     create: limiter("create", config.createPerMinute),
+    report: limiter("report", config.createPerMinute),
     api: limiter("api", config.apiPerMinute),
     redirect: limiter("redirect", config.redirectPerMinute),
   };

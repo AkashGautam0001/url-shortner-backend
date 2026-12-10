@@ -1,5 +1,6 @@
 import z from "zod";
 import { serverConfig } from "../config/index.js";
+import { REPORT_REASONS } from "../models/moderation.model.js";
 
 /** Common browser/server limit; longer URLs are almost always abuse. */
 export const MAX_URL_LENGTH = 2048;
@@ -67,3 +68,29 @@ export const originalUrlSchema = z
 export const createUrlSchema = z.object({ originalUrl: originalUrlSchema });
 
 export const getOriginalUrlSchema = z.object({ shortUrl: shortCodeSchema });
+
+export const reportUrlSchema = z.object({
+  shortUrl: shortCodeSchema,
+  reason: z.enum(REPORT_REASONS),
+  details: z.string().trim().max(500).optional(),
+});
+
+const domainInput = z.string().trim().min(1).max(253);
+const adminReason = z.string().trim().min(3).max(200);
+
+export const blockDomainSchema = z.object({ domain: domainInput, reason: adminReason });
+
+export const unblockDomainSchema = z.object({ domain: domainInput });
+
+export const setLinkStatusSchema = z.object({
+  shortUrl: shortCodeSchema,
+  status: z.enum(["active", "flagged", "blocked"]),
+  reason: adminReason.optional(),
+});
+
+export const listReportsSchema = z.object({
+  status: z.enum(["open", "resolved"]).default("open"),
+  limit: z.number().int().min(1).max(200).default(50),
+});
+
+export const resolveReportsSchema = z.object({ shortUrl: shortCodeSchema });

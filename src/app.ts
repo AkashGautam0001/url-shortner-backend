@@ -17,6 +17,8 @@ import { createTrpcRouter } from "./routers/trpc/index.js";
 import { createRedirectHandler } from "./controllers/url.controller.js";
 import { createHealthRouter, type HealthDependencies } from "./controllers/health.controller.js";
 import type { UrlService } from "./services/url.service.js";
+import type { ModerationService } from "./services/moderation.service.js";
+import { createContextFactory } from "./routers/trpc/context.js";
 import { NotFoundError } from "./utils/errors/app.error.js";
 
 /** Largest JSON body we accept. A create request is a URL of at most 2 KB. */
@@ -33,6 +35,9 @@ export interface SecurityOptions {
 
 export interface AppDependencies {
   urlService: UrlService;
+  moderation: ModerationService;
+  /** Bearer token for admin.* procedures; the admin API is disabled when unset. */
+  adminToken?: string;
   health: HealthDependencies;
   security: SecurityOptions;
 }
@@ -46,7 +51,13 @@ export interface AppDependencies {
  *   trust proxy -> security headers -> probes (no limits) -> CORS ->
  *   correlation id -> rate limits -> body parsing -> routes -> 404 -> errors
  */
-export function createApp({ urlService, health, security }: AppDependencies): Express {
+export function createApp({
+  urlService,
+  moderation,
+  adminToken,
+  health,
+  security,
+}: AppDependencies): Express {
   const app = express();
   const limiters = createRateLimiters(security.rateLimits, security.rateLimitStore);
   const apiCors = createCors(security.corsOrigins);
@@ -65,10 +76,12 @@ export function createApp({ urlService, health, security }: AppDependencies): Ex
   // its own body (with a size cap), so express.json is not used here.
   app.use("/trpc", apiCors, limiters.api);
   app.use("/trpc/url.create", limiters.create);
+  app.use("/trpc/url.report", limiters.report);
   app.use(
     "/trpc",
     createExpressMiddleware({
-      router: createTrpcRouter({ urlService }),
+      router: createTrpcRouter({ urlService, moderation }),
+      createContext: createContextFactory(adminToken),
       allowBatching: false,
       maxBodySize: MAX_BODY_BYTES,
     }),

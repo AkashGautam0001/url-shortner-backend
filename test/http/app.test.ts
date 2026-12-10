@@ -29,7 +29,12 @@ describe("HTTP API", () => {
 
   beforeEach(() => {
     ctx = createInMemoryService();
-    app = createApp({ urlService: ctx.service, health: healthyDeps(), security: testSecurity() });
+    app = createApp({
+      urlService: ctx.service,
+      moderation: ctx.moderation,
+      health: healthyDeps(),
+      security: testSecurity(),
+    });
   });
 
   describe("GET /api/v1/ping", () => {
@@ -155,6 +160,7 @@ describe("HTTP API", () => {
       expect(res.body.result.data).toEqual({
         originalUrl: "https://example.com/landing",
         shortUrl,
+        status: "active",
       });
       expect(ctx.store.clicksOf(shortUrl)).toBe(0);
     });

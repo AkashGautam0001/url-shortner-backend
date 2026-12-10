@@ -3,12 +3,28 @@ import { once } from "node:events";
 import { serverConfig } from "./config/index.js";
 import logger from "./config/logger.config.js";
 import { connectDB, disconnectDB, pingDB } from "./config/db.config.js";
-import { closeRedis, createRedisRateLimitStore, initRedis, pingRedis } from "./config/redis.js";
+import {
+  acquireLock,
+  closeRedis,
+  createRedisRateLimitStore,
+  initRedis,
+  pingRedis,
+  redisVerdictCache,
+} from "./config/redis.js";
 import { createApp } from "./app.js";
 import { UrlService } from "./services/url.service.js";
 import { UrlRepository } from "./repositories/url.repository.js";
 import { CacheRepository } from "./repositories/cache.repository.js";
-import { createGracefulShutdown, type GracefulShutdown } from "./utils/graceful-shutdown.js";
+import { ModerationRepository } from "./repositories/moderation.repository.js";
+import { UrlSafetyService } from "./services/safety.service.js";
+import { ModerationService } from "./services/moderation.service.js";
+import { GoogleSafeBrowsingChecker } from "./safety/safe-browsing.js";
+import { startRescanJob } from "./jobs/rescan.job.js";
+import {
+  createGracefulShutdown,
+  type Closeable,
+  type GracefulShutdown,
+} from "./utils/graceful-shutdown.js";
 
 /**
  * Composition root: the only place that creates real dependencies.
@@ -18,7 +34,8 @@ import { createGracefulShutdown, type GracefulShutdown } from "./utils/graceful-
  * restarts it instead of routing traffic to a broken instance.
  */
 
-const resources = [
+/** Closed in order on shutdown: background jobs first, then connections. */
+const resources: Closeable[] = [
   { name: "MongoDB", close: disconnectDB },
   { name: "Redis", close: closeRedis },
 ];
@@ -29,9 +46,41 @@ async function main(): Promise<void> {
   await connectDB();
   await initRedis();
 
-  const urlService = new UrlService(new UrlRepository(), new CacheRepository());
+  const cache = new CacheRepository();
+  const moderationRepository = new ModerationRepository();
+  const threatChecker = serverConfig.SAFE_BROWSING_API_KEY
+    ? new GoogleSafeBrowsingChecker({
+        apiKey: serverConfig.SAFE_BROWSING_API_KEY,
+        cache: redisVerdictCache,
+      })
+    : null;
+  if (!threatChecker) {
+    logger.warn("SAFE_BROWSING_API_KEY not set: reputation checks and re-scans are disabled");
+  }
+
+  const urlService = new UrlService(
+    new UrlRepository(),
+    cache,
+    new UrlSafetyService(moderationRepository, threatChecker),
+  );
+  const moderation = new ModerationService(moderationRepository, cache, threatChecker, {
+    reportsToFlag: serverConfig.REPORTS_TO_FLAG,
+    ipHashSecret: serverConfig.IP_HASH_SECRET,
+  });
+
+  if (threatChecker && serverConfig.RESCAN_INTERVAL_MS > 0) {
+    const job = startRescanJob({
+      moderation,
+      intervalMs: serverConfig.RESCAN_INTERVAL_MS,
+      acquireLock,
+    });
+    resources.unshift({ name: "Re-scan job", close: job.stop });
+  }
+
   const app = createApp({
     urlService,
+    moderation,
+    adminToken: serverConfig.ADMIN_API_TOKEN,
     health: {
       checks: { mongodb: pingDB },
       optionalChecks: { redis: pingRedis },

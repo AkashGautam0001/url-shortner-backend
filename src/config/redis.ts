@@ -66,3 +66,23 @@ export const createRedisRateLimitStore = (prefix: string): Store =>
     prefix,
     sendCommand: (...args: string[]) => redisClient.sendCommand(args) as Promise<RedisReply>,
   });
+
+/**
+ * Distributed lock: true for exactly one caller until the TTL expires.
+ * Used so a periodic job runs on one instance, not on every replica.
+ */
+export async function acquireLock(key: string, ttlMs: number): Promise<boolean> {
+  const result = await redisClient.set(key, String(process.pid), {
+    condition: "NX",
+    expiration: { type: "PX", value: ttlMs },
+  });
+  return result === "OK";
+}
+
+/** Short-lived Redis cache for reputation verdicts. */
+export const redisVerdictCache = {
+  get: (key: string) => redisClient.get(key),
+  set: async (key: string, value: string, ttlSeconds: number) => {
+    await redisClient.set(key, value, { expiration: { type: "EX", value: ttlSeconds } });
+  },
+};

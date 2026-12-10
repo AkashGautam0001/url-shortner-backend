@@ -1,10 +1,13 @@
 import { router } from "./context.js";
 import { createUrlController } from "../../controllers/url.controller.js";
+import { createAdminController } from "../../controllers/admin.controller.js";
 import type { UrlService } from "../../services/url.service.js";
+import type { ModerationService } from "../../services/moderation.service.js";
 
-export const createTrpcRouter = (deps: { urlService: UrlService }) =>
+export const createTrpcRouter = (deps: { urlService: UrlService; moderation: ModerationService }) =>
   router({
-    url: router(createUrlController(deps.urlService)),
+    url: router(createUrlController(deps.urlService, deps.moderation)),
+    admin: router(createAdminController(deps.moderation)),
   });
 
 /** Import this type in TypeScript clients for end-to-end type safety. */
