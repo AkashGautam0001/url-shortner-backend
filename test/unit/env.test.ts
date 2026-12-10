@@ -25,6 +25,11 @@ describe("parseEnv", () => {
       BASE_URL: "http://localhost:3001",
       SHUTDOWN_TIMEOUT_MS: 10_000,
       SHUTDOWN_DELAY_MS: 0,
+      TRUST_PROXY: 0,
+      CORS_ORIGINS: [],
+      RATE_LIMIT_CREATE_PER_MINUTE: 10,
+      RATE_LIMIT_API_PER_MINUTE: 120,
+      RATE_LIMIT_REDIRECT_PER_MINUTE: 300,
     });
   });
 
@@ -91,6 +96,35 @@ describe("parseEnv", () => {
         BASE_URL: "https://sho.rt",
       });
       expect(config.NODE_ENV).toBe("production");
+    });
+  });
+
+  describe("security settings", () => {
+    it("parses a comma-separated CORS allow-list", () => {
+      expect(
+        parseEnv({ CORS_ORIGINS: " https://app.example.com , http://localhost:5173 " })
+          .CORS_ORIGINS,
+      ).toEqual(["https://app.example.com", "http://localhost:5173"]);
+    });
+
+    it.each([
+      ["wildcard", "*"],
+      ["a path", "https://app.example.com/path"],
+      ["a trailing slash", "https://app.example.com/"],
+      ["no scheme", "app.example.com"],
+    ])("rejects a CORS origin with %s", (_label, origin) => {
+      expect(parseError({ CORS_ORIGINS: origin }).problems[0]).toMatch(/^CORS_ORIGINS/);
+    });
+
+    it("accepts a proxy hop count and rejects nonsense", () => {
+      expect(parseEnv({ TRUST_PROXY: "1" }).TRUST_PROXY).toBe(1);
+      expect(parseError({ TRUST_PROXY: "true" }).problems[0]).toMatch(/^TRUST_PROXY/);
+    });
+
+    it("rejects a zero rate limit", () => {
+      expect(parseError({ RATE_LIMIT_CREATE_PER_MINUTE: "0" }).problems[0]).toMatch(
+        /^RATE_LIMIT_CREATE_PER_MINUTE/,
+      );
     });
   });
 });

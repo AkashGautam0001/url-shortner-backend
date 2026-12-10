@@ -9,6 +9,31 @@ const REQUIRED_IN_PRODUCTION = ["MONGO_URI", "REDIS_PASSWORD", "BASE_URL"] as co
 
 const port = z.coerce.number().int().min(1).max(65_535);
 const milliseconds = z.coerce.number().int().min(0).max(120_000);
+const perMinute = z.coerce.number().int().min(1).max(100_000);
+
+/** "https://app.example.com" style origins: scheme + host (+ port), nothing else. */
+const ORIGIN_REGEX = /^https?:\/\/[a-z0-9.-]+(:\d{1,5})?$/i;
+
+const corsOrigins = z
+  .string()
+  .default("")
+  .transform((value) =>
+    value
+      .split(",")
+      .map((origin) => origin.trim())
+      .filter(Boolean),
+  )
+  .pipe(
+    z.array(
+      z
+        .string()
+        .refine((origin) => origin !== "*", "Wildcard '*' is not allowed; list origins explicitly")
+        .refine(
+          (origin) => origin === "*" || ORIGIN_REGEX.test(origin),
+          "Must be an origin like https://app.example.com (no path or trailing slash)",
+        ),
+    ),
+  );
 
 const envSchema = z.object({
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
@@ -34,6 +59,22 @@ const envSchema = z.object({
   SHUTDOWN_TIMEOUT_MS: milliseconds.default(10_000),
   /** Time to keep serving after readiness turns 503, so load balancers stop routing first. */
   SHUTDOWN_DELAY_MS: milliseconds.default(0),
+
+  /**
+   * Number of reverse proxies in front of the app (load balancer, ingress).
+   * Express then takes the client IP from X-Forwarded-For, skipping that
+   * many hops. 0 = use the socket address. Never "trust all": clients
+   * could spoof X-Forwarded-For and dodge rate limits.
+   */
+  TRUST_PROXY: z.coerce.number().int().min(0).max(10).default(0),
+
+  /** Comma-separated browser origins allowed to call the API. Empty = no CORS. */
+  CORS_ORIGINS: corsOrigins,
+
+  /** Per client IP, per minute. */
+  RATE_LIMIT_CREATE_PER_MINUTE: perMinute.default(10),
+  RATE_LIMIT_API_PER_MINUTE: perMinute.default(120),
+  RATE_LIMIT_REDIRECT_PER_MINUTE: perMinute.default(300),
 });
 
 export type ServerConfig = z.infer<typeof envSchema>;

@@ -2,11 +2,15 @@ import { describe, expect, it, vi } from "vitest";
 import request from "supertest";
 import { createApp } from "../../src/app.js";
 import type { HealthDependencies } from "../../src/controllers/health.controller.js";
-import { createInMemoryService, healthyDeps } from "../fakes/in-memory.js";
+import { createInMemoryService, healthyDeps, testSecurity } from "../fakes/in-memory.js";
 
 const buildApp = (health: Partial<HealthDependencies> = {}) => {
   const ctx = createInMemoryService();
-  const app = createApp({ urlService: ctx.service, health: { ...healthyDeps(), ...health } });
+  const app = createApp({
+    urlService: ctx.service,
+    health: { ...healthyDeps(), ...health },
+    security: testSecurity(),
+  });
   return { app, ctx };
 };
 

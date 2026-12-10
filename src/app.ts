@@ -1,39 +1,93 @@
 import express, { type Express } from "express";
 import { createExpressMiddleware } from "@trpc/server/adapters/express";
 import v1Router from "./routers/v1/index.router.js";
-import { appErrorHandler, genericErrorHandler } from "./middlewares/error.middleware.js";
+import {
+  appErrorHandler,
+  genericErrorHandler,
+  httpErrorHandler,
+} from "./middlewares/error.middleware.js";
 import { attachCorrelationIdMiddleware } from "./middlewares/correlation.middleware.js";
+import { createCors, securityHeaders } from "./middlewares/security.middleware.js";
+import {
+  createRateLimiters,
+  type RateLimitConfig,
+  type RateLimitStoreFactory,
+} from "./middlewares/rate-limit.middleware.js";
 import { createTrpcRouter } from "./routers/trpc/index.js";
 import { createRedirectHandler } from "./controllers/url.controller.js";
 import { createHealthRouter, type HealthDependencies } from "./controllers/health.controller.js";
 import type { UrlService } from "./services/url.service.js";
+import { NotFoundError } from "./utils/errors/app.error.js";
+
+/** Largest JSON body we accept. A create request is a URL of at most 2 KB. */
+const MAX_BODY_BYTES = 10 * 1024;
+
+export interface SecurityOptions {
+  /** Number of reverse proxies in front of the app (see TRUST_PROXY). */
+  trustProxy: number;
+  corsOrigins: readonly string[];
+  rateLimits: RateLimitConfig;
+  /** Shared store for rate-limit counters (Redis in production, in-memory if omitted). */
+  rateLimitStore?: RateLimitStoreFactory;
+}
 
 export interface AppDependencies {
   urlService: UrlService;
   health: HealthDependencies;
+  security: SecurityOptions;
 }
 
 /**
  * Builds the Express app without starting it or opening any connection.
  * server.ts wires real dependencies; tests pass in-memory ones and drive
  * the app with Supertest.
+ *
+ * Middleware order matters:
+ *   trust proxy -> security headers -> probes (no limits) -> CORS ->
+ *   correlation id -> rate limits -> body parsing -> routes -> 404 -> errors
  */
-export function createApp({ urlService, health }: AppDependencies): Express {
+export function createApp({ urlService, health, security }: AppDependencies): Express {
   const app = express();
+  const limiters = createRateLimiters(security.rateLimits, security.rateLimitStore);
+  const apiCors = createCors(security.corsOrigins);
 
-  // Probes go first: no body parsing or correlation IDs needed.
+  app.set("trust proxy", security.trustProxy);
+  app.use(securityHeaders());
+
+  // Probes are polled constantly by the orchestrator: never rate limited.
   app.use(createHealthRouter(health));
 
-  app.use(express.json());
-  app.use(express.urlencoded({ extended: true }));
   app.use(attachCorrelationIdMiddleware);
 
-  app.use("/trpc", createExpressMiddleware({ router: createTrpcRouter({ urlService }) }));
+  // --- tRPC API ---
+  // Batching is disabled: otherwise one HTTP request could carry hundreds of
+  // url.create calls and count only once against the rate limit. tRPC parses
+  // its own body (with a size cap), so express.json is not used here.
+  app.use("/trpc", apiCors, limiters.api);
+  app.use("/trpc/url.create", limiters.create);
+  app.use(
+    "/trpc",
+    createExpressMiddleware({
+      router: createTrpcRouter({ urlService }),
+      allowBatching: false,
+      maxBodySize: MAX_BODY_BYTES,
+    }),
+  );
+
+  // --- REST API ---
+  app.use("/api", apiCors, limiters.api, express.json({ limit: MAX_BODY_BYTES }));
   app.use("/api/v1", v1Router);
 
-  // Must stay LAST: it matches any single-segment path.
-  app.get("/:shortUrl", createRedirectHandler(urlService));
+  // --- Redirects ---
+  // Must stay LAST among routes: it matches any single-segment path.
+  app.get("/:shortUrl", limiters.redirect, createRedirectHandler(urlService));
 
+  // Anything else (e.g. POST /abc, GET /a/b) gets a JSON 404, not Express' HTML page.
+  app.use(() => {
+    throw new NotFoundError("Route not found");
+  });
+
+  app.use(httpErrorHandler);
   app.use(appErrorHandler);
   app.use(genericErrorHandler);
 

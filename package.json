@@ -22,10 +22,14 @@
   "dependencies": {
     "@trpc/client": "^11.10.0",
     "@trpc/server": "^11.10.0",
+    "cors": "^2.8.6",
     "dotenv": "^17.2.3",
     "express": "^5.2.1",
+    "express-rate-limit": "^8.7.6",
+    "helmet": "^9.0.0",
     "mongoose": "^9.2.3",
     "nodemon": "^3.1.14",
+    "rate-limit-redis": "^6.0.2",
     "redis": "^5.11.0",
     "uuid": "^13.0.0",
     "winston": "^3.19.0",
@@ -34,6 +38,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
+    "@types/cors": "^2.8.19",
     "@types/express": "^5.0.6",
     "@types/node": "^25.0.3",
     "@types/supertest": "^7.2.1",

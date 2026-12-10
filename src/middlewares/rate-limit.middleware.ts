@@ -1,0 +1,73 @@
+import type { Request, RequestHandler, Response } from "express";
+import { rateLimit, type Store } from "express-rate-limit";
+import logger from "../config/logger.config.js";
+
+export interface RateLimitConfig {
+  createPerMinute: number;
+  apiPerMinute: number;
+  redirectPerMinute: number;
+}
+
+/** Builds a shared store per limiter (Redis in production). Omit for in-memory. */
+export type RateLimitStoreFactory = (prefix: string) => Store;
+
+export interface RateLimiters {
+  /** url.create: the expensive, spam-prone operation. */
+  create: RequestHandler;
+  /** Everything under /trpc and /api. */
+  api: RequestHandler;
+  /** GET /:shortCode, which also slows down enumeration of codes. */
+  redirect: RequestHandler;
+}
+
+const MESSAGE = "Too many requests, please try again later";
+
+const sendTooManyRequests = (req: Request, res: Response) => {
+  logger.warn("Rate limit exceeded", { ip: req.ip, method: req.method, path: req.originalUrl });
+
+  if (req.originalUrl.startsWith("/trpc/")) {
+    // Same envelope tRPC uses for its own errors, so tRPC clients can parse it.
+    res.status(429).json({
+      error: {
+        message: MESSAGE,
+        code: -32029,
+        data: { code: "TOO_MANY_REQUESTS", httpStatus: 429 },
+      },
+    });
+    return;
+  }
+  res.status(429).json({ success: false, code: "TOO_MANY_REQUESTS", message: MESSAGE });
+};
+
+/**
+ * Fixed-window limits per client IP (IPv6 grouped by /56, so one user can't
+ * rotate through their own address block).
+ *
+ * - Keyed on req.ip, which is only correct when TRUST_PROXY matches the
+ *   real number of proxies in front of the app.
+ * - Fails OPEN: if Redis is down, requests are allowed rather than blocked,
+ *   matching the rest of the app's degrade-don't-die behaviour.
+ * - Sends RateLimit / RateLimit-Policy (IETF draft-8) and Retry-After headers.
+ */
+export function createRateLimiters(
+  config: RateLimitConfig,
+  storeFactory?: RateLimitStoreFactory,
+): RateLimiters {
+  const limiter = (name: string, limit: number) =>
+    rateLimit({
+      windowMs: 60_000,
+      limit,
+      identifier: name,
+      standardHeaders: "draft-8",
+      legacyHeaders: false,
+      passOnStoreError: true,
+      store: storeFactory?.(`rl:${name}:`),
+      handler: sendTooManyRequests,
+    });
+
+  return {
+    create: limiter("create", config.createPerMinute),
+    api: limiter("api", config.apiPerMinute),
+    redirect: limiter("redirect", config.redirectPerMinute),
+  };
+}

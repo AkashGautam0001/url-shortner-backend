@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { serverConfig } from "./config/index.js";
 import logger from "./config/logger.config.js";
 import { connectDB, disconnectDB, pingDB } from "./config/db.config.js";
-import { closeRedis, initRedis, pingRedis } from "./config/redis.js";
+import { closeRedis, createRedisRateLimitStore, initRedis, pingRedis } from "./config/redis.js";
 import { createApp } from "./app.js";
 import { UrlService } from "./services/url.service.js";
 import { UrlRepository } from "./repositories/url.repository.js";
@@ -36,6 +36,16 @@ async function main(): Promise<void> {
       checks: { mongodb: pingDB },
       optionalChecks: { redis: pingRedis },
       isShuttingDown: () => lifecycle?.isShuttingDown() ?? false,
+    },
+    security: {
+      trustProxy: serverConfig.TRUST_PROXY,
+      corsOrigins: serverConfig.CORS_ORIGINS,
+      rateLimits: {
+        createPerMinute: serverConfig.RATE_LIMIT_CREATE_PER_MINUTE,
+        apiPerMinute: serverConfig.RATE_LIMIT_API_PER_MINUTE,
+        redirectPerMinute: serverConfig.RATE_LIMIT_REDIRECT_PER_MINUTE,
+      },
+      rateLimitStore: createRedisRateLimitStore,
     },
   });
 

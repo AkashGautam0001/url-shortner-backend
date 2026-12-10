@@ -9,6 +9,11 @@ export default defineConfig({
       BASE_URL: "https://sho.rt",
     },
     restoreMocks: true,
+    // Vitest 5's on-disk module cache intermittently serves a stale module
+    // after files are rewritten in bulk (git stash/checkout, formatters),
+    // failing every suite with "Cannot read properties of undefined
+    // (reading 'config')". Transforms are fast here, so correctness wins.
+    fsModuleCache: false,
     projects: [
       {
         extends: true,

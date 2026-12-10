@@ -1,8 +1,15 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import request from "supertest";
-import { createApp } from "../../src/app.js";
+import type { Express } from "express";
+import { createApp, type SecurityOptions } from "../../src/app.js";
 import { connectDB, disconnectDB, pingDB } from "../../src/config/db.config.js";
-import { closeRedis, initRedis, pingRedis, redisClient } from "../../src/config/redis.js";
+import {
+  closeRedis,
+  createRedisRateLimitStore,
+  initRedis,
+  pingRedis,
+  redisClient,
+} from "../../src/config/redis.js";
 import { Url } from "../../src/models/url.model.js";
 import { CacheRepository } from "../../src/repositories/cache.repository.js";
 import { UrlRepository } from "../../src/repositories/url.repository.js";
@@ -13,14 +20,24 @@ import { UrlService } from "../../src/services/url.service.js";
  * the same wiring as server.ts, minus app.listen().
  */
 
-const app = createApp({
-  urlService: new UrlService(new UrlRepository(), new CacheRepository()),
-  health: {
-    checks: { mongodb: pingDB },
-    optionalChecks: { redis: pingRedis },
-    isShuttingDown: () => false,
-  },
-});
+/** Same wiring as server.ts. Built after Redis connects (the rate-limit store needs it). */
+const buildApp = (rateLimits: SecurityOptions["rateLimits"]) =>
+  createApp({
+    urlService: new UrlService(new UrlRepository(), new CacheRepository()),
+    health: {
+      checks: { mongodb: pingDB },
+      optionalChecks: { redis: pingRedis },
+      isShuttingDown: () => false,
+    },
+    security: {
+      trustProxy: 0,
+      corsOrigins: [],
+      rateLimits,
+      rateLimitStore: createRedisRateLimitStore,
+    },
+  });
+
+let app: Express;
 
 const clicksOf = async (shortUrl: string) => (await Url.findOne({ shortUrl }).lean())?.clicks ?? 0;
 
@@ -35,6 +52,7 @@ describe("URL flow (MongoDB + Redis)", () => {
     await connectDB();
     await initRedis();
     await Url.syncIndexes();
+    app = buildApp({ createPerMinute: 1_000, apiPerMinute: 1_000, redirectPerMinute: 1_000 });
   });
 
   afterAll(async () => {
@@ -135,6 +153,28 @@ describe("URL flow (MongoDB + Redis)", () => {
       } finally {
         await initRedis();
       }
+    });
+  });
+
+  describe("rate limiting (Redis store)", () => {
+    it("shares one budget across app instances, like multiple servers behind a load balancer", async () => {
+      const limits = { createPerMinute: 3, apiPerMinute: 1_000, redirectPerMinute: 1_000 };
+      const serverA = buildApp(limits);
+      const serverB = buildApp(limits);
+      const create = (target: Express) =>
+        request(target).post("/trpc/url.create").send({ originalUrl: "https://example.com" });
+
+      expect((await create(serverA)).status).toBe(200);
+      expect((await create(serverB)).status).toBe(200);
+      expect((await create(serverA)).status).toBe(200);
+
+      const blocked = await create(serverB);
+      expect(blocked.status).toBe(429);
+      expect(blocked.body.error.data.code).toBe("TOO_MANY_REQUESTS");
+      expect(Number(blocked.headers["retry-after"])).toBeGreaterThan(0);
+
+      const keys = await redisClient.keys("rl:create:*");
+      expect(keys).toHaveLength(1);
     });
   });
 });

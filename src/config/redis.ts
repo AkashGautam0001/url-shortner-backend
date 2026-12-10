@@ -1,4 +1,6 @@
 import { createClient } from "redis";
+import type { Store } from "express-rate-limit";
+import { RedisStore, type RedisReply } from "rate-limit-redis";
 import logger from "./logger.config.js";
 import { serverConfig } from "./index.js";
 
@@ -53,3 +55,14 @@ export async function closeRedis(): Promise<void> {
 export async function pingRedis(): Promise<void> {
   await redisClient.ping();
 }
+
+/**
+ * Rate-limit counters in Redis, shared by every app instance (an in-memory
+ * store would give each instance its own budget). Create after initRedis():
+ * the store loads its Lua script on construction.
+ */
+export const createRedisRateLimitStore = (prefix: string): Store =>
+  new RedisStore({
+    prefix,
+    sendCommand: (...args: string[]) => redisClient.sendCommand(args) as Promise<RedisReply>,
+  });

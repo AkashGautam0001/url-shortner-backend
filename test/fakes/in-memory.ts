@@ -1,3 +1,4 @@
+import type { SecurityOptions } from "../../src/app.js";
 import { UrlService } from "../../src/services/url.service.js";
 import type { ResolvedUrl, UrlCache, UrlRecord, UrlStore } from "../../src/services/url.service.js";
 
@@ -70,4 +71,12 @@ export const healthyDeps = () => ({
   checks: { mongodb: async () => {} },
   optionalChecks: { redis: async () => {} },
   isShuttingDown: () => false,
+});
+
+/** Security options for tests: no proxies, no CORS, limits too high to trip by accident. */
+export const testSecurity = (overrides: Partial<SecurityOptions> = {}): SecurityOptions => ({
+  trustProxy: 0,
+  corsOrigins: [],
+  rateLimits: { createPerMinute: 1_000, apiPerMinute: 1_000, redirectPerMinute: 1_000 },
+  ...overrides,
 });

@@ -2,7 +2,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import request from "supertest";
 import type { Express } from "express";
 import { createApp } from "../../src/app.js";
-import { createInMemoryService, healthyDeps, TEST_BASE_URL } from "../fakes/in-memory.js";
+import {
+  createInMemoryService,
+  healthyDeps,
+  TEST_BASE_URL,
+  testSecurity,
+} from "../fakes/in-memory.js";
 
 /**
  * Drives the real Express app + tRPC stack over HTTP, with in-memory
@@ -24,7 +29,7 @@ describe("HTTP API", () => {
 
   beforeEach(() => {
     ctx = createInMemoryService();
-    app = createApp({ urlService: ctx.service, health: healthyDeps() });
+    app = createApp({ urlService: ctx.service, health: healthyDeps(), security: testSecurity() });
   });
 
   describe("GET /api/v1/ping", () => {
