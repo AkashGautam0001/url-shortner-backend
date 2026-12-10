@@ -1,10 +1,9 @@
 import express from "express";
 import { pingHandler } from "../../controllers/ping.controller.js";
-import { validateRequestBody } from "../../validators/index.js";
-import { pingSchema } from "../../validators/ping.validator.js";
 
 const pingRouter = express.Router();
 
-pingRouter.get("/", validateRequestBody(pingSchema), pingHandler); //resolve it
+// GET requests have no body, so there is nothing to validate here.
+pingRouter.get("/", pingHandler);
 
 export default pingRouter;

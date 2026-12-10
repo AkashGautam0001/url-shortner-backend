@@ -1,6 +1,9 @@
 import { serverConfig } from "../config/index.js";
 import { redisClient } from "../config/redis.js";
 
+/** Hot links stay cached for a day; misses fall back to MongoDB. */
+const URL_CACHE_TTL_SECONDS = 60 * 60 * 24;
+
 export class CacheRepository {
   async getNextId(): Promise<number> {
     const key = serverConfig.REDIS_COUNTER_KEY;
@@ -16,7 +19,7 @@ export class CacheRepository {
     if (!redisClient.isOpen) {
       await redisClient.connect();
     }
-    await redisClient.set(key, originalUrl, { EX: 6400 });
+    await redisClient.set(key, originalUrl, { EX: URL_CACHE_TTL_SECONDS });
     return;
   }
 

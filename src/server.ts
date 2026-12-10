@@ -26,9 +26,10 @@ app.use(attachCorrelationIdMiddleware);
 
 app.use("/trpc", createExpressMiddleware({ router: trpcRouter }));
 
-app.get("/:shortUrl", redirectUrl);
-
 app.use("/api/v1", v1Router);
+
+// Must stay LAST: it matches any single-segment path.
+app.get("/:shortUrl", redirectUrl);
 
 /**
  * Add the error handler middleware
@@ -37,7 +38,7 @@ app.use("/api/v1", v1Router);
 app.use(appErrorHandler);
 app.use(genericErrorHandler);
 
-app.listen(process.env.PORT, async () => {
+app.listen(serverConfig.PORT, async () => {
   logger.info(`Server running at http://localhost:${serverConfig.PORT}`);
   await connectDB();
   await initRedis();

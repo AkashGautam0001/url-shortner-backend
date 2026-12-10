@@ -1,0 +1,53 @@
+import z from "zod";
+import { serverConfig } from "../config/index.js";
+
+/** Common browser/server limit; longer URLs are almost always abuse. */
+export const MAX_URL_LENGTH = 2048;
+
+/**
+ * Short codes are base62 today. Anything else (e.g. "favicon.ico",
+ * "robots.txt", path traversal attempts) is rejected before we touch
+ * Redis or MongoDB.
+ */
+export const SHORT_CODE_REGEX = /^[0-9a-zA-Z]{1,16}$/;
+
+export const shortCodeSchema = z
+  .string()
+  .regex(SHORT_CODE_REGEX, "Invalid short code");
+
+const ownHostname = new URL(serverConfig.BASE_URL).hostname.toLowerCase();
+
+/**
+ * Destination URL rules (first line of defence against malicious links):
+ * - only http/https: blocks javascript:, data:, file:, vbscript: (XSS / local-file tricks)
+ * - no embedded credentials: blocks "https://yourbank.com@evil.com" phishing
+ * - not our own domain: prevents redirect loops and short-link chaining
+ * - bounded length
+ */
+export const originalUrlSchema = z
+  .string()
+  .trim()
+  .min(1, "URL is required")
+  .max(MAX_URL_LENGTH, `URL must be at most ${MAX_URL_LENGTH} characters`)
+  .pipe(z.url({ protocol: /^https?$/, message: "Must be a valid http(s) URL" }))
+  .superRefine((value, ctx) => {
+    const url = new URL(value);
+
+    if (url.username || url.password) {
+      ctx.addIssue({
+        code: "custom",
+        message: "URLs with embedded credentials are not allowed",
+      });
+    }
+
+    if (url.hostname.toLowerCase() === ownHostname) {
+      ctx.addIssue({
+        code: "custom",
+        message: "Cannot shorten a URL that points to this service",
+      });
+    }
+  });
+
+export const createUrlSchema = z.object({ originalUrl: originalUrlSchema });
+
+export const getOriginalUrlSchema = z.object({ shortUrl: shortCodeSchema });

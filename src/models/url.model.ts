@@ -1,20 +1,23 @@
 import mongoose, { Document, Schema } from "mongoose";
 
 export interface IUrl extends Document {
-    originalUrl: string;
-    shortUrl: string;
-    clicks: number;
-    createdAt: Date;
-    updatedAt: Date;
+  originalUrl: string;
+  shortUrl: string;
+  clicks: number;
+  createdAt: Date;
+  updatedAt: Date;
 }
 
-const urlSchema = new Schema<IUrl>({
+const urlSchema = new Schema<IUrl>(
+  {
     originalUrl: { type: String, required: true },
-    shortUrl: { type: String, required: true, unique: true, index: true },
+    // `unique` already creates the index used by the redirect lookup.
+    shortUrl: { type: String, required: true, unique: true },
     clicks: { type: Number, default: 0 },
-}, { timestamps: true });
+  },
+  { timestamps: true },
+);
 
-urlSchema.index({createdAt: -1})
-urlSchema.index({shortUrl:1})
+urlSchema.index({ createdAt: -1 });
 
 export const Url = mongoose.model<IUrl>("Url", urlSchema);

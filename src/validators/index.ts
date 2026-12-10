@@ -1,35 +1,33 @@
 import { NextFunction, Request, Response } from "express";
-import { ZodObject } from "zod";
-import logger from "../config/logger.config.js";
+import { ZodError, ZodType } from "zod";
 
-export const validateRequestBody = (schema: ZodObject) => {
-  return async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      await schema.parseAsync(req.body);
-      logger.info(req.body);
-      next();
-    } catch (error) {
-      res.status(400).json({
-        message: "Invalid request body",
-        success: false,
-        error: error,
-      });
-    }
-  };
-};
+/** Client-safe summary of validation problems: field path + message only. */
+const formatIssues = (error: ZodError) =>
+  error.issues.map((issue) => ({
+    path: issue.path.join("."),
+    message: issue.message,
+  }));
 
-export const validateQueryParams = (schema: ZodObject) => {
-  return async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      await schema.parseAsync(req.body);
-      console.log(req.body);
-      next();
-    } catch (error) {
+const validate =
+  (source: "body" | "query" | "params", schema: ZodType) =>
+  async (req: Request, res: Response, next: NextFunction) => {
+    const result = await schema.safeParseAsync(req[source] ?? {});
+
+    if (!result.success) {
       res.status(400).json({
-        message: "Invalid request body",
         success: false,
-        error: error,
+        code: "BAD_REQUEST",
+        message: `Invalid request ${source}`,
+        errors: formatIssues(result.error),
       });
+      return;
     }
+
+    next();
   };
-};
+
+export const validateRequestBody = (schema: ZodType) => validate("body", schema);
+
+export const validateQueryParams = (schema: ZodType) => validate("query", schema);
+
+export const validateRouteParams = (schema: ZodType) => validate("params", schema);

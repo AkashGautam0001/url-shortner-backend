@@ -1,8 +1,13 @@
 import { serverConfig } from "../config/index.js";
-import logger from "../config/logger.config.js";
 import { CacheRepository } from "../repositories/cache.repository.js";
 import { UrlRepository } from "../repositories/url.repository.js";
 import { toBase62 } from "../utils/base62.js";
+import { NotFoundError } from "../utils/errors/app.error.js";
+
+export interface ResolvedUrl {
+  originalUrl: string;
+  shortUrl: string;
+}
 
 export class UrlService {
   constructor(
@@ -16,43 +21,40 @@ export class UrlService {
     const url = await this.urlRepository.create({ originalUrl, shortUrl });
     await this.cacheRepository.setUrlMapping(shortUrl, originalUrl);
 
-    const baseUrl = serverConfig.BASE_URL;
-    const fullUrl = `${baseUrl}/${shortUrl}`;
-
     return {
       id: url._id.toString(),
       shortUrl,
       originalUrl,
-      fullUrl,
+      fullUrl: `${serverConfig.BASE_URL}/${shortUrl}`,
       createdAt: url.createdAt,
       updatedAt: url.updatedAt,
     };
   }
 
-  async getOriginalUrl(shortUrl: string) {
-    const originalUrl = await this.cacheRepository.getUrlMapping(shortUrl);
-    logger.info(originalUrl);
-    if (originalUrl) {
-      await this.urlRepository.incrementClicks(shortUrl);
-      return {
-        originalUrl,
-        shortUrl,
-      };
+  /**
+   * Resolves a short code to its destination (cache-aside).
+   * Pure read: it does NOT count a click, so API lookups don't
+   * inflate analytics. Only the redirect path calls recordClick().
+   *
+   * @throws NotFoundError when the code does not exist.
+   */
+  async getOriginalUrl(shortUrl: string): Promise<ResolvedUrl> {
+    const cached = await this.cacheRepository.getUrlMapping(shortUrl);
+    if (cached) {
+      return { originalUrl: cached, shortUrl };
     }
-    const url = await this.urlRepository.findStatsByShortUrl(shortUrl);
 
-    if (!url) throw new Error("URL not found");
+    const url = await this.urlRepository.findByShortUrl(shortUrl);
+    if (!url) {
+      throw new NotFoundError("Short URL not found");
+    }
 
-    await this.urlRepository.incrementClicks(shortUrl);
     await this.cacheRepository.setUrlMapping(shortUrl, url.originalUrl);
-
-    return {
-      originalUrl: url.originalUrl,
-      shortUrl: url.shortUrl,
-    };
+    return { originalUrl: url.originalUrl, shortUrl: url.shortUrl };
   }
 
-  async incrementClicks(shortUrl: string) {
+  /** Counts exactly one click for a redirect. */
+  async recordClick(shortUrl: string): Promise<void> {
     await this.urlRepository.incrementClicks(shortUrl);
   }
 }
