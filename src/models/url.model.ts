@@ -12,6 +12,8 @@ export interface IUrl extends Document {
   status: LinkStatus;
   statusReason?: string;
   lastScannedAt?: Date;
+  /** Counter id behind a generated code; absent for custom aliases and older links. */
+  seq?: number;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -32,6 +34,7 @@ const urlSchema = new Schema<IUrl>(
     status: { type: String, enum: LINK_STATUSES, default: "active" },
     statusReason: { type: String },
     lastScannedAt: { type: Date },
+    seq: { type: Number },
   },
   { timestamps: true },
 );
@@ -41,5 +44,7 @@ urlSchema.index({ createdAt: -1 });
 urlSchema.index({ domainKey: 1 });
 // Re-scan job: oldest-scanned, non-blocked links first.
 urlSchema.index({ status: 1, lastScannedAt: 1 });
+// Counter recovery: highest seq in one index read. Sparse: aliases have none.
+urlSchema.index({ seq: -1 }, { sparse: true });
 
 export const Url = mongoose.model<IUrl>("Url", urlSchema);

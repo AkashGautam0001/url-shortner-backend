@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  aliasSchema,
+  createUrlSchema,
   MAX_URL_LENGTH,
   originalUrlSchema,
   shortCodeSchema,
@@ -40,14 +42,43 @@ describe("originalUrlSchema", () => {
 });
 
 describe("shortCodeSchema", () => {
-  it.each(["1", "abc", "aZ09", "Z".repeat(16)])("accepts %s", (code) => {
-    expect(shortCodeSchema.safeParse(code).success).toBe(true);
-  });
+  it.each(["1", "abc", "aZ09xY7", "launch-2027", "my_link", "Z".repeat(32)])(
+    "accepts %s (legacy codes, generated codes and aliases)",
+    (code) => {
+      expect(shortCodeSchema.safeParse(code).success).toBe(true);
+    },
+  );
 
-  it.each(["", "favicon.ico", "robots.txt", "../etc", "a-b", "a_b", "Z".repeat(17)])(
+  it.each(["", "favicon.ico", "robots.txt", "../etc", "a b", "a%20b", "Z".repeat(33)])(
     "rejects %j",
     (code) => {
       expect(shortCodeSchema.safeParse(code).success).toBe(false);
     },
   );
+});
+
+describe("aliasSchema", () => {
+  it.each(["abc", "launch-2027", "Spring_Sale", "a1b", "x".repeat(32)])("accepts %s", (alias) => {
+    expect(aliasSchema.safeParse(alias).success).toBe(true);
+  });
+
+  it.each([
+    ["too short", "ab"],
+    ["too long", "x".repeat(33)],
+    ["leading dash", "-promo"],
+    ["trailing underscore", "promo_"],
+    ["dot", "promo.html"],
+    ["slash", "a/b"],
+    ["space", "my promo"],
+    ["unicode", "café"],
+  ])("rejects an alias with %s", (_label, alias) => {
+    expect(aliasSchema.safeParse(alias).success).toBe(false);
+  });
+
+  it("is optional on create", () => {
+    expect(createUrlSchema.safeParse({ originalUrl: "https://example.com" }).success).toBe(true);
+    expect(
+      createUrlSchema.safeParse({ originalUrl: "https://example.com", alias: "x" }).success,
+    ).toBe(false);
+  });
 });

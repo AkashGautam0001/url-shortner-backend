@@ -1,4 +1,3 @@
-import { serverConfig } from "../config/index.js";
 import { redisClient } from "../config/redis.js";
 import type { LinkStatus } from "../services/safety.service.js";
 import type { ResolvedUrl, UrlCache } from "../services/url.service.js";
@@ -24,10 +23,6 @@ interface CachedLink {
  * plain URL strings and are read as active links.
  */
 export class CacheRepository implements UrlCache {
-  async getNextId(): Promise<number> {
-    return redisClient.incr(serverConfig.REDIS_COUNTER_KEY);
-  }
-
   async setUrlMapping(link: ResolvedUrl): Promise<void> {
     const value: CachedLink = { u: link.originalUrl, s: link.status, r: link.statusReason };
     await redisClient.set(urlKey(link.shortUrl), JSON.stringify(value), {

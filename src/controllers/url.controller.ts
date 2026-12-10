@@ -22,7 +22,7 @@ import {
 export const createUrlController = (urlService: UrlService, moderation: ModerationService) => ({
   create: publicProcedure
     .input(createUrlSchema)
-    .mutation(({ input }) => urlService.createShortUrl(input.originalUrl)),
+    .mutation(({ input }) => urlService.createShortUrl(input.originalUrl, input.alias)),
 
   getOriginalUrl: publicProcedure
     .input(getOriginalUrlSchema)

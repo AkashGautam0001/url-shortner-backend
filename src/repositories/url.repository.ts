@@ -1,5 +1,14 @@
 import { toDomainKey, Url, type IUrl } from "../models/url.model.js";
-import type { NewUrl, ResolvedUrl, UrlRecord, UrlStore } from "../services/url.service.js";
+import {
+  DuplicateShortCodeError,
+  type NewUrl,
+  type ResolvedUrl,
+  type UrlRecord,
+  type UrlStore,
+} from "../services/url.service.js";
+
+const isDuplicateKeyError = (error: unknown) =>
+  typeof error === "object" && error !== null && (error as { code?: number }).code === 11000;
 
 /** Maps a Mongoose document to a plain record so Mongoose never leaks upward. */
 const toRecord = (url: IUrl): UrlRecord => ({
@@ -15,8 +24,22 @@ const toRecord = (url: IUrl): UrlRecord => ({
 
 export class UrlRepository implements UrlStore {
   async create(data: NewUrl): Promise<UrlRecord> {
-    const url = await new Url({ ...data, domainKey: toDomainKey(data.domain) }).save();
-    return toRecord(url);
+    try {
+      const url = await new Url({ ...data, domainKey: toDomainKey(data.domain) }).save();
+      return toRecord(url);
+    } catch (error) {
+      // shortUrl is the only unique index on this collection.
+      if (isDuplicateKeyError(error)) throw new DuplicateShortCodeError(data.shortUrl);
+      throw error;
+    }
+  }
+
+  async findMaxSeq(): Promise<number> {
+    const top = await Url.findOne({ seq: { $exists: true } })
+      .sort({ seq: -1 })
+      .select({ _id: 0, seq: 1 })
+      .lean();
+    return top?.seq ?? 0;
   }
 
   /** Minimal projection for the hot redirect path. */

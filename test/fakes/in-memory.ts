@@ -13,7 +13,9 @@ import {
   type DomainBlocklist,
   type LinkStatus,
 } from "../../src/services/safety.service.js";
-import { UrlService } from "../../src/services/url.service.js";
+import { ShortCodeCodec, type ShortCodeEncoder } from "../../src/shortcode/code-permutation.js";
+import { BlockIdAllocator, type IdCounter } from "../../src/shortcode/id-allocator.js";
+import { DuplicateShortCodeError, UrlService } from "../../src/services/url.service.js";
 import type {
   NewUrl,
   ResolvedUrl,
@@ -25,6 +27,7 @@ import type {
 export interface StoredLink extends UrlRecord {
   domain: string;
   lastScannedAt?: Date;
+  seq?: number;
 }
 
 /** In-memory UrlStore: behaves like MongoDB for the operations the service uses. */
@@ -33,7 +36,7 @@ export class InMemoryUrlStore implements UrlStore {
 
   async create(data: NewUrl): Promise<UrlRecord> {
     if (this.records.has(data.shortUrl)) {
-      throw new Error(`E11000 duplicate key error: shortUrl "${data.shortUrl}"`);
+      throw new DuplicateShortCodeError(data.shortUrl);
     }
     const now = new Date();
     const record: StoredLink = {
@@ -64,6 +67,12 @@ export class InMemoryUrlStore implements UrlStore {
     if (record) record.clicks += 1;
   }
 
+  async findMaxSeq(): Promise<number> {
+    let max = 0;
+    for (const record of this.records.values()) max = Math.max(max, record.seq ?? 0);
+    return max;
+  }
+
   clicksOf(shortUrl: string): number {
     return this.records.get(shortUrl)?.clicks ?? 0;
   }
@@ -73,16 +82,26 @@ export class InMemoryUrlStore implements UrlStore {
   }
 }
 
-/** In-memory UrlCache: an INCR counter plus a key/value map. */
-export class InMemoryUrlCache implements UrlCache {
-  /** Last id handed out; set it to make the next id predictable. */
-  counter = 0;
-  readonly mappings = new Map<string, ResolvedUrl>();
+/** In-memory Redis counter: INCRBY plus "raise to at least". */
+export class InMemoryIdCounter implements IdCounter {
+  /** Last id reserved; set it to make the next id predictable. */
+  value = 0;
+  reserveCalls = 0;
 
-  async getNextId(): Promise<number> {
-    this.counter += 1;
-    return this.counter;
+  async reserve(count: number): Promise<number> {
+    this.reserveCalls++;
+    this.value += count;
+    return this.value;
   }
+
+  async ensureAtLeast(value: number): Promise<void> {
+    this.value = Math.max(this.value, value);
+  }
+}
+
+/** In-memory UrlCache: a key/value map. */
+export class InMemoryUrlCache implements UrlCache {
+  readonly mappings = new Map<string, ResolvedUrl>();
 
   async getUrlMapping(shortUrl: string): Promise<ResolvedUrl | null> {
     const link = this.mappings.get(shortUrl);
@@ -231,21 +250,38 @@ export class FakeThreatChecker implements ThreatChecker {
 
 export const TEST_BASE_URL = "https://sho.rt";
 export const TEST_IP_HASH_SECRET = "test-ip-hash-secret-0123456789";
+export const TEST_SHORT_CODE_SECRET = "test-short-code-secret-0123456789abcdef";
+export const testCodec = new ShortCodeCodec(TEST_SHORT_CODE_SECRET);
 
 export function createInMemoryService(
-  options: { threatChecker?: ThreatChecker | null; reportsToFlag?: number } = {},
+  options: {
+    threatChecker?: ThreatChecker | null;
+    reportsToFlag?: number;
+    /** Ids reserved per counter call; 1 keeps tests simple and predictable. */
+    idBlockSize?: number;
+    codes?: ShortCodeEncoder;
+  } = {},
 ) {
   const store = new InMemoryUrlStore();
   const cache = new InMemoryUrlCache();
+  const counter = new InMemoryIdCounter();
+  const ids = new BlockIdAllocator(counter, options.idBlockSize ?? 1);
   const moderationStore = new InMemoryModerationStore(store.records);
   const threatChecker = options.threatChecker ?? null;
   const safety = new UrlSafetyService(moderationStore, threatChecker);
-  const service = new UrlService(store, cache, safety, TEST_BASE_URL);
+  const service = new UrlService({
+    store,
+    cache,
+    safety,
+    ids,
+    codes: options.codes ?? testCodec,
+    baseUrl: TEST_BASE_URL,
+  });
   const moderation = new ModerationService(moderationStore, cache, threatChecker, {
     reportsToFlag: options.reportsToFlag ?? 3,
     ipHashSecret: TEST_IP_HASH_SECRET,
   });
-  return { store, cache, moderationStore, safety, service, moderation };
+  return { store, cache, counter, ids, moderationStore, safety, service, moderation };
 }
 
 /** Health dependencies where every check passes and no shutdown is in progress. */

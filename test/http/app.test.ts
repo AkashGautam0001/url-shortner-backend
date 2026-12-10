@@ -6,6 +6,7 @@ import {
   createInMemoryService,
   healthyDeps,
   TEST_BASE_URL,
+  testCodec,
   testSecurity,
 } from "../fakes/in-memory.js";
 
@@ -49,10 +50,11 @@ describe("HTTP API", () => {
     it("creates a short URL", async () => {
       const data = await createLink("https://example.com/landing");
       expect(data).toMatchObject({
-        shortUrl: "1",
-        fullUrl: `${TEST_BASE_URL}/1`,
+        shortUrl: testCodec.encode(1),
+        fullUrl: `${TEST_BASE_URL}/${testCodec.encode(1)}`,
         originalUrl: "https://example.com/landing",
       });
+      expect(data.shortUrl).toMatch(/^[0-9a-zA-Z]{7}$/);
     });
 
     it.each([
@@ -110,7 +112,7 @@ describe("HTTP API", () => {
       });
     });
 
-    it.each(["/favicon.ico", "/robots.txt", "/a-b"])(
+    it.each(["/favicon.ico", "/robots.txt", "/a.b", "/%2e%2e"])(
       "rejects %s without touching cache or store",
       async (path) => {
         const cacheSpy = vi.spyOn(ctx.cache, "getUrlMapping");

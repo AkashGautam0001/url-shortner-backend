@@ -97,7 +97,7 @@ describe("GET /ready (readiness)", () => {
 describe("dependency outages over HTTP", () => {
   it("url.create returns 503 SERVICE_UNAVAILABLE when the counter is down", async () => {
     const { app, ctx } = buildApp();
-    vi.spyOn(ctx.cache, "getNextId").mockRejectedValue(new Error("redis down"));
+    vi.spyOn(ctx.counter, "reserve").mockRejectedValue(new Error("redis down"));
 
     const res = await request(app)
       .post("/trpc/url.create")

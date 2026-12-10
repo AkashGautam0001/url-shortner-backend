@@ -22,6 +22,8 @@ describe("parseEnv", () => {
       REDIS_USERNAME: "default",
       REDIS_PASSWORD: undefined,
       REDIS_COUNTER_KEY: "counter",
+      SHORT_CODE_SECRET: "development-only-short-code-secret",
+      ID_BLOCK_SIZE: 100,
       BASE_URL: "http://localhost:3001",
       SHUTDOWN_TIMEOUT_MS: 10_000,
       SHUTDOWN_DELAY_MS: 0,
@@ -84,13 +86,14 @@ describe("parseEnv", () => {
   });
 
   describe("in production", () => {
-    it("requires MONGO_URI, REDIS_PASSWORD, BASE_URL and IP_HASH_SECRET to be set explicitly", () => {
+    it("requires every secret and the production URLs to be set explicitly", () => {
       const error = parseError({ NODE_ENV: "production" });
       expect(error.problems).toEqual([
         "MONGO_URI: Required in production",
         "REDIS_PASSWORD: Required in production",
         "BASE_URL: Required in production",
         "IP_HASH_SECRET: Required in production",
+        "SHORT_CODE_SECRET: Required in production",
       ]);
     });
 
@@ -101,6 +104,7 @@ describe("parseEnv", () => {
         REDIS_PASSWORD: "secret",
         BASE_URL: "https://sho.rt",
         IP_HASH_SECRET: "a-long-random-production-secret",
+        SHORT_CODE_SECRET: "another-long-random-production-secret",
       });
       expect(config.NODE_ENV).toBe("production");
     });
@@ -131,6 +135,12 @@ describe("parseEnv", () => {
     it("requires a long admin token so it can't be brute-forced", () => {
       expect(parseError({ ADMIN_API_TOKEN: "short" }).problems[0]).toMatch(/^ADMIN_API_TOKEN/);
       expect(parseEnv({ ADMIN_API_TOKEN: "x".repeat(32) }).ADMIN_API_TOKEN).toHaveLength(32);
+    });
+
+    it("requires a long short-code secret and a sane id block size", () => {
+      expect(parseError({ SHORT_CODE_SECRET: "short" }).problems[0]).toMatch(/^SHORT_CODE_SECRET/);
+      expect(parseError({ ID_BLOCK_SIZE: "0" }).problems[0]).toMatch(/^ID_BLOCK_SIZE/);
+      expect(parseEnv({ ID_BLOCK_SIZE: "1" }).ID_BLOCK_SIZE).toBe(1);
     });
 
     it("allows disabling the re-scan job with 0", () => {

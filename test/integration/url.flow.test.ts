@@ -13,6 +13,9 @@ import {
 import { Url } from "../../src/models/url.model.js";
 import { AbuseReport, BlockedDomain } from "../../src/models/moderation.model.js";
 import { CacheRepository } from "../../src/repositories/cache.repository.js";
+import { RedisIdCounter } from "../../src/repositories/counter.repository.js";
+import { ShortCodeCodec } from "../../src/shortcode/code-permutation.js";
+import { BlockIdAllocator } from "../../src/shortcode/id-allocator.js";
 import { ModerationRepository } from "../../src/repositories/moderation.repository.js";
 import { UrlRepository } from "../../src/repositories/url.repository.js";
 import { ModerationService } from "../../src/services/moderation.service.js";
@@ -26,16 +29,26 @@ import { UrlService } from "../../src/services/url.service.js";
 
 /** Same wiring as server.ts. Built after Redis connects (the rate-limit store needs it). */
 const ADMIN_TOKEN = "integration-admin-token-0123456789abcdef";
+const COUNTER_KEY = "test:counter"; // REDIS_COUNTER_KEY in setup-env.ts
+const codec = new ShortCodeCodec("integration-short-code-secret-0123456789");
 
-const buildApp = (rateLimits: SecurityOptions["rateLimits"], trustProxy = 0) => {
+const buildService = (idBlockSize = 1) =>
+  new UrlService({
+    store: new UrlRepository(),
+    cache: new CacheRepository(),
+    safety: new UrlSafetyService(new ModerationRepository(), null),
+    ids: new BlockIdAllocator(new RedisIdCounter(), idBlockSize),
+    codes: codec,
+  });
+
+const buildApp = (
+  rateLimits: SecurityOptions["rateLimits"],
+  { trustProxy = 0, idBlockSize = 1 } = {},
+) => {
   const cache = new CacheRepository();
   const moderationRepository = new ModerationRepository();
   return createApp({
-    urlService: new UrlService(
-      new UrlRepository(),
-      cache,
-      new UrlSafetyService(moderationRepository, null),
-    ),
+    urlService: buildService(idBlockSize),
     moderation: new ModerationService(moderationRepository, cache, null, {
       reportsToFlag: 2,
       ipHashSecret: "integration-ip-hash-secret",
@@ -102,11 +115,93 @@ describe("URL flow (MongoDB + Redis)", () => {
     expect(ttl).toBeLessThanOrEqual(86_400);
   });
 
-  it("allocates ids from the Redis counter", async () => {
+  it("allocates ids from the Redis counter and shuffles them into 7-character codes", async () => {
     const a = await createLink("https://example.com/a");
     const b = await createLink("https://example.com/b");
-    expect([a.shortUrl, b.shortUrl]).toEqual(["1", "2"]);
-    expect(await redisClient.get("test:counter")).toBe("2");
+    expect([a.shortUrl, b.shortUrl]).toEqual([codec.encode(1), codec.encode(2)]);
+    expect(await redisClient.get(COUNTER_KEY)).toBe("2");
+    expect((await Url.findOne({ shortUrl: b.shortUrl }).lean())?.seq).toBe(2);
+  });
+
+  it("reserves ids in blocks, so most creates don't touch the counter", async () => {
+    const blockApp = buildApp(
+      { createPerMinute: 1_000, apiPerMinute: 1_000, redirectPerMinute: 1_000 },
+      { idBlockSize: 10 },
+    );
+    for (let i = 0; i < 3; i++) {
+      await request(blockApp)
+        .post("/trpc/url.create")
+        .send({ originalUrl: `https://example.com/${i}` })
+        .expect(200);
+    }
+    expect(await redisClient.get(COUNTER_KEY)).toBe("10");
+  });
+
+  describe("counter recovery", () => {
+    it("recovers when Redis loses the counter, without overwriting existing links", async () => {
+      const a = await createLink("https://example.com/a");
+      const b = await createLink("https://example.com/b");
+      await redisClient.del(COUNTER_KEY); // flush / failover without persistence
+
+      const c = await createLink("https://example.com/c");
+
+      expect(c.shortUrl).toBe(codec.encode(3));
+      expect(await redisClient.get(COUNTER_KEY)).toBe("3");
+      for (const [code, url] of [
+        [a.shortUrl, "https://example.com/a"],
+        [b.shortUrl, "https://example.com/b"],
+      ]) {
+        const res = await request(app).get(`/${code}`);
+        expect(res.headers.location).toBe(url);
+      }
+    });
+
+    it("startup recovery raises the counter to the highest stored id", async () => {
+      await createLink("https://example.com/a");
+      await createLink("https://example.com/b");
+      await redisClient.del(COUNTER_KEY);
+
+      await expect(buildService().recoverIdCounter()).resolves.toBe(2);
+      expect(await redisClient.get(COUNTER_KEY)).toBe("2");
+    });
+
+    it("never lowers the counter (atomic Lua compare-and-set)", async () => {
+      const counter = new RedisIdCounter();
+      await redisClient.set(COUNTER_KEY, "500");
+      await counter.ensureAtLeast(42);
+      expect(await redisClient.get(COUNTER_KEY)).toBe("500");
+      await counter.ensureAtLeast(3_521_614_606_207);
+      expect(await redisClient.get(COUNTER_KEY)).toBe("3521614606207");
+    });
+  });
+
+  describe("custom aliases", () => {
+    it("creates and redirects an alias", async () => {
+      const res = await request(app)
+        .post("/trpc/url.create")
+        .send({ originalUrl: "https://example.com/launch", alias: "launch-2027" });
+      expect(res.status).toBe(200);
+      expect(res.body.result.data.shortUrl).toBe("launch-2027");
+
+      const redirect = await request(app).get("/launch-2027");
+      expect(redirect.status).toBe(302);
+      expect(redirect.headers.location).toBe("https://example.com/launch");
+      expect(await redisClient.get(COUNTER_KEY)).toBeNull(); // no id used
+    });
+
+    it("lets exactly one of two concurrent requests win the same alias", async () => {
+      const create = (n: number) =>
+        request(app)
+          .post("/trpc/url.create")
+          .send({ originalUrl: `https://example.com/${n}`, alias: "contested" });
+
+      const results = await Promise.all([create(1), create(2)]);
+
+      expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
+      const loser = results.find((r) => r.status === 409)!;
+      expect(loser.body.error.data.code).toBe("CONFLICT");
+      expect(await Url.countDocuments({ shortUrl: "contested" })).toBe(1);
+    });
   });
 
   it("redirects on a cache miss and refills the cache", async () => {
@@ -222,7 +317,7 @@ describe("URL flow (MongoDB + Redis)", () => {
     it("counts one report per reporter and flags the link at the threshold", async () => {
       const proxied = buildApp(
         { createPerMinute: 1_000, apiPerMinute: 1_000, redirectPerMinute: 1_000 },
-        1,
+        { trustProxy: 1 },
       );
       const { shortUrl } = await createLink("https://example.com/promo");
       const report = (ip: string) =>

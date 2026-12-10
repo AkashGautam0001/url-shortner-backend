@@ -10,6 +10,7 @@ const REQUIRED_IN_PRODUCTION = [
   "REDIS_PASSWORD",
   "BASE_URL",
   "IP_HASH_SECRET",
+  "SHORT_CODE_SECRET",
 ] as const;
 
 const port = z.coerce.number().int().min(1).max(65_535);
@@ -54,6 +55,18 @@ const envSchema = z.object({
   REDIS_USERNAME: z.string().min(1).default("default"),
   REDIS_PASSWORD: z.string().min(1).optional(),
   REDIS_COUNTER_KEY: z.string().min(1).default("counter"),
+
+  /**
+   * Key for shuffling counter ids into short codes. Never change it once
+   * links exist: new ids would map to different codes, and every one that
+   * hits an existing code costs a retry.
+   */
+  SHORT_CODE_SECRET: z
+    .string()
+    .min(32, "Must be at least 32 characters")
+    .default("development-only-short-code-secret"),
+  /** Ids each instance reserves from Redis at a time (1 = one INCRBY per link). */
+  ID_BLOCK_SIZE: z.coerce.number().int().min(1).max(10_000).default(100),
 
   BASE_URL: z
     .url({ protocol: /^https?$/, message: "Must be an http(s) URL" })

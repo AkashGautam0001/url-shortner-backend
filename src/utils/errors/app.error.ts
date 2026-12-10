@@ -96,6 +96,13 @@ export class UnsafeUrlError extends AppError {
   }
 }
 
+/** The requested custom alias is in use or reserved. */
+export class AliasTakenError extends AppError {
+  constructor(message = "This alias is not available") {
+    super(message, 409, "ALIAS_TAKEN", "CONFLICT");
+  }
+}
+
 /** The link exists but was disabled for abuse. 410: it's gone on purpose, don't retry. */
 export class LinkBlockedError extends AppError {
   constructor(message = "This link has been disabled because it violates our policy") {
