@@ -2,6 +2,7 @@ import type { Request, RequestHandler, Response } from "express";
 import { ipKeyGenerator, rateLimit, type Store } from "express-rate-limit";
 import logger from "../config/logger.config.js";
 import { getAuth } from "./auth.middleware.js";
+import { rateLimited } from "../observability/metrics.js";
 
 export interface RateLimitConfig {
   createPerMinute: number;
@@ -28,8 +29,14 @@ export interface RateLimiters {
 
 const MESSAGE = "Too many requests, please try again later";
 
-const sendTooManyRequests = (req: Request, res: Response) => {
-  logger.warn("Rate limit exceeded", { ip: req.ip, method: req.method, path: req.originalUrl });
+const sendTooManyRequests = (limiter: string) => (req: Request, res: Response) => {
+  rateLimited.inc({ limiter });
+  logger.warn("Rate limit exceeded", {
+    limiter,
+    ip: req.ip,
+    method: req.method,
+    path: req.originalUrl.split("?")[0],
+  });
 
   if (req.originalUrl.startsWith("/trpc/")) {
     // Same envelope tRPC uses for its own errors, so tRPC clients can parse it.
@@ -78,7 +85,7 @@ export function createRateLimiters(
       legacyHeaders: false,
       passOnStoreError: true,
       store: storeFactory?.(`rl:${name}:`),
-      handler: sendTooManyRequests,
+      handler: sendTooManyRequests(name),
     });
 
   return {

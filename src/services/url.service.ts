@@ -1,5 +1,6 @@
 import { serverConfig } from "../config/index.js";
 import logger from "../config/logger.config.js";
+import { cacheLookups, linksCreated } from "../observability/metrics.js";
 import type { ShortCodeEncoder } from "../shortcode/code-permutation.js";
 import type { IdAllocator } from "../shortcode/id-allocator.js";
 import {
@@ -188,6 +189,7 @@ export class UrlService {
       if (quotaHeld && owner) await this.releaseQuota(owner.userId);
       throw error;
     }
+    linksCreated.inc({ type: alias ? "alias" : "generated", owner: owner ? "user" : "anonymous" });
     const shortUrl = url.shortUrl;
     await this.warmCache({
       originalUrl,
@@ -357,8 +359,13 @@ export class UrlService {
   /** Cache reads are best-effort: if Redis is down, fall through to MongoDB. */
   private async readCache(shortUrl: string): Promise<ResolvedUrl | typeof CACHED_NOT_FOUND | null> {
     try {
-      return await this.urlCache.getUrlMapping(shortUrl);
+      const cached = await this.urlCache.getUrlMapping(shortUrl);
+      cacheLookups.inc({
+        result: cached === CACHED_NOT_FOUND ? "negative_hit" : cached ? "hit" : "miss",
+      });
+      return cached;
     } catch (error) {
+      cacheLookups.inc({ result: "error" });
       logger.warn("Cache read failed, falling back to database", {
         shortUrl,
         message: errorMessage(error),

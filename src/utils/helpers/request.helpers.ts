@@ -1,12 +1,12 @@
-import { AsyncLocalStorage } from "async_hooks";
+import { AsyncLocalStorage } from "node:async_hooks";
 
-type AsyncLocalStorageType = {
+interface RequestContext {
   correlationId: string;
-};
+}
 
-export const asyncLocalStorage = new AsyncLocalStorage<AsyncLocalStorageType>(); // created a instance
+/** Per-request context that follows the request through every await. */
+export const asyncLocalStorage = new AsyncLocalStorage<RequestContext>();
 
-export const getCorreclationId = () => {
-  const asyncStore = asyncLocalStorage.getStore();
-  return asyncStore?.correlationId || "Unknown-error-while-creating-correlation-id";
-};
+/** The current request's correlation id; undefined outside a request (startup, jobs). */
+export const getCorrelationId = (): string | undefined =>
+  asyncLocalStorage.getStore()?.correlationId;

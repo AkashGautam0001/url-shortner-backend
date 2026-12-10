@@ -1,0 +1,16 @@
+# Only package files, tsconfig and src/ are needed to build the image.
+.git
+.github
+node_modules
+dist
+coverage
+logs
+test
+docs
+deploy
+*.md
+.env
+.env.*
+!.env.example
+Dockerfile
+docker-compose.yml

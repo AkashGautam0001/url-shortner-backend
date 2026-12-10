@@ -1,0 +1,102 @@
+# Local stack: the app with MongoDB and Redis.
+#
+#   docker compose up --build
+#
+# With Jaeger (traces) and Prometheus (metrics) as well:
+#
+#   OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318 docker compose --profile observability up --build
+#
+# The default secrets below are for local use only. Put real values in a .env
+# file next to this one (docker compose reads it) or in your environment.
+
+name: url-shortener
+
+x-secrets: &local-only
+  REDIS_PASSWORD: ${REDIS_PASSWORD:-local-redis-password-change-me}
+
+services:
+  app:
+    build: .
+    image: url-shortener:local
+    ports:
+      - "${APP_PORT:-3001}:3001"
+    environment:
+      <<: *local-only
+      NODE_ENV: production
+      PORT: "3001"
+      BASE_URL: ${BASE_URL:-http://localhost:3001}
+      MONGO_URI: mongodb://mongo:27017/url-shortener
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      SHORT_CODE_SECRET: ${SHORT_CODE_SECRET:-local-short-code-secret-change-me-0123456789}
+      IP_HASH_SECRET: ${IP_HASH_SECRET:-local-ip-hash-secret-change-me}
+      ADMIN_API_TOKEN: ${ADMIN_API_TOKEN:-local-admin-token-change-me-0123456789}
+      METRICS_TOKEN: ${METRICS_TOKEN:-local-metrics-token-change-me}
+      SAFE_BROWSING_API_KEY: ${SAFE_BROWSING_API_KEY:-}
+      GEO_COUNTRY_HEADER: ${GEO_COUNTRY_HEADER:-}
+      # Empty = tracing off. Set to http://jaeger:4318 with the observability profile.
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_SERVICE_NAME: url-shortener
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    # Hardening: the app needs no writable filesystem and no Linux capabilities.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # 10 s drain in the app, so give it a little longer before SIGKILL.
+    stop_grace_period: 15s
+
+  mongo:
+    image: mongo:8.0
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+    # Not published to the host: only the app can reach it.
+
+  redis:
+    image: redis:7.4-alpine
+    environment:
+      <<: *local-only
+    # AOF persistence keeps the id counter and unprocessed click events across restarts.
+    command: ["sh", "-c", 'exec redis-server --requirepass "$$REDIS_PASSWORD" --appendonly yes']
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", 'redis-cli -a "$$REDIS_PASSWORD" --no-auth-warning ping | grep -q PONG']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    profiles: ["observability"]
+    ports:
+      - "${JAEGER_UI_PORT:-16686}:16686"
+
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    profiles: ["observability"]
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "${PROMETHEUS_PORT:-9090}:9090"
+    depends_on:
+      - app
+
+volumes:
+  mongo-data:
+  redis-data:

@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import dotenv from "dotenv";
 import { describe, expect, it } from "vitest";
 import { ConfigError, parseEnv } from "../../src/config/env.js";
 
@@ -40,6 +42,10 @@ describe("parseEnv", () => {
       CLICK_BATCH_SIZE: 500,
       CLICK_STREAM_MAX_LENGTH: 1_000_000,
       GEO_COUNTRY_HEADER: undefined,
+      LOG_LEVEL: "http",
+      LOG_FILES: false,
+      METRICS_TOKEN: undefined,
+      API_DOCS_ENABLED: true,
       SAFE_BROWSING_API_KEY: undefined,
       ADMIN_API_TOKEN: undefined,
       IP_HASH_SECRET: "development-only-ip-hash-secret",
@@ -79,6 +85,12 @@ describe("parseEnv", () => {
       "cf-ipcountry",
     );
     expect(() => parseEnv({ GEO_COUNTRY_HEADER: "x: y" })).toThrow(/GEO_COUNTRY_HEADER/);
+  });
+
+  it(".env.example lists every variable and passes validation as is", () => {
+    const example = dotenv.parse(readFileSync(".env.example", "utf8"));
+    expect(Object.keys(example)).toEqual(expect.arrayContaining(Object.keys(parseEnv({}))));
+    expect(() => parseEnv(example)).not.toThrow();
   });
 
   it("treats empty strings as unset", () => {

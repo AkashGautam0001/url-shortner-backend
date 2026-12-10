@@ -24,6 +24,12 @@ import type { AnalyticsService, ClickTracker } from "./services/analytics.servic
 import { createContext } from "./routers/trpc/context.js";
 import { createAuthMiddleware } from "./middlewares/auth.middleware.js";
 import { NotFoundError } from "./utils/errors/app.error.js";
+import swaggerUi from "swagger-ui-express";
+import {
+  createMetricsHandler,
+  createRequestObserver,
+} from "./middlewares/observability.middleware.js";
+import { buildOpenApiDocument } from "./docs/openapi.js";
 
 /** Largest JSON body we accept. A create request is a URL of at most 2 KB. */
 const MAX_BODY_BYTES = 10 * 1024;
@@ -55,6 +61,10 @@ export interface AppDependencies {
   dailyLinkQuota?: number;
   health: HealthDependencies;
   security: SecurityOptions;
+  /** GET /metrics for Prometheus. Omitted = enabled without a token. */
+  metrics?: { enabled: boolean; token?: string };
+  /** GET /openapi.json and the Swagger UI at /docs. Omitted = not served. */
+  apiDocs?: { baseUrl: string };
 }
 
 /**
@@ -63,9 +73,10 @@ export interface AppDependencies {
  * the app with Supertest.
  *
  * Middleware order matters:
- *   trust proxy -> security headers -> probes (no limits) -> CORS ->
- *   correlation id -> authentication -> rate limits (per user or per IP) ->
- *   body parsing -> routes -> 404 -> errors
+ *   trust proxy -> security headers -> probes and /metrics (no limits) ->
+ *   correlation id -> request log + latency metric -> API docs -> CORS ->
+ *   authentication -> rate limits (per user or per IP) -> body parsing ->
+ *   routes -> 404 -> errors
  */
 export function createApp({
   urlService,
@@ -80,6 +91,8 @@ export function createApp({
   dailyLinkQuota = 1000,
   health,
   security,
+  metrics = { enabled: true },
+  apiDocs,
 }: AppDependencies): Express {
   const app = express();
   const limiters = createRateLimiters(security.rateLimits, security.rateLimitStore);
@@ -93,7 +106,28 @@ export function createApp({
   // Probes are polled constantly by the orchestrator: never rate limited.
   app.use(createHealthRouter(health));
 
+  // Scraped every few seconds: never rate limited, logged or timed.
+  if (metrics.enabled) app.get("/metrics", createMetricsHandler(metrics.token));
+
   app.use(attachCorrelationIdMiddleware);
+  const trpcRouter = createTrpcRouter({
+    urlService,
+    links,
+    moderation,
+    accounts,
+    analytics,
+    anonymousLinks,
+    dailyLinkQuota,
+  });
+  app.use(createRequestObserver(new Set(Object.keys(trpcRouter._def.procedures))));
+
+  if (apiDocs) {
+    const document = buildOpenApiDocument(apiDocs.baseUrl);
+    app.get("/openapi.json", (_req, res) => {
+      res.json(document);
+    });
+    app.use("/docs", swaggerUi.serve, swaggerUi.setup(document));
+  }
 
   // --- tRPC API ---
   // Batching is disabled: otherwise one HTTP request could carry hundreds of
@@ -105,15 +139,7 @@ export function createApp({
   app.use(
     "/trpc",
     createExpressMiddleware({
-      router: createTrpcRouter({
-        urlService,
-        links,
-        moderation,
-        accounts,
-        analytics,
-        anonymousLinks,
-        dailyLinkQuota,
-      }),
+      router: trpcRouter,
       createContext,
       allowBatching: false,
       maxBodySize: MAX_BODY_BYTES,

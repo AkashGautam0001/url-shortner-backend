@@ -1,4 +1,5 @@
 import logger from "../config/logger.config.js";
+import { clickFallbacks } from "../observability/metrics.js";
 import {
   buildClickEvent,
   type ClickEvent,
@@ -74,7 +75,10 @@ export class ClickTracker {
         shortUrl: event.shortUrl,
         message: errorMessage(error),
       });
-      if (!event.bot) await this.fallback.incrementClicks(event.shortUrl);
+      if (!event.bot) {
+        clickFallbacks.inc();
+        await this.fallback.incrementClicks(event.shortUrl);
+      }
     }
   }
 }

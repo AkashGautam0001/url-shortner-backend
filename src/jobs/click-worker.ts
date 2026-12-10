@@ -1,6 +1,8 @@
+import { SpanStatusCode, trace } from "@opentelemetry/api";
 import logger from "../config/logger.config.js";
 import { decodeClick, type StoredClick } from "../analytics/click-event.js";
 import type { ClickSink } from "../services/analytics.service.js";
+import { clickBatchFailures, clicksDropped, clicksStored } from "../observability/metrics.js";
 
 export interface StreamEntry {
   id: string;
@@ -44,6 +46,8 @@ export interface ClickWorker {
 
 const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
+const tracer = trace.getTracer("url-shortener");
+
 /**
  * Moves click events from the stream into MongoDB in batches.
  *
@@ -75,7 +79,21 @@ export function createClickWorker({
     }
     if (entries.length === 0) entries = await source.read(batchSize, wait);
     if (entries.length === 0) return 0;
+    // One trace per non-empty batch (empty polls aren't traced). A no-op when tracing is off.
+    return tracer.startActiveSpan("click-worker batch", async (span) => {
+      span.setAttribute("clicks.batch_size", entries.length);
+      try {
+        return await storeBatch(entries);
+      } catch (error) {
+        span.setStatus({ code: SpanStatusCode.ERROR, message: errorMessage(error) });
+        throw error;
+      } finally {
+        span.end();
+      }
+    });
+  };
 
+  const storeBatch = async (entries: StreamEntry[]): Promise<number> => {
     const events: StoredClick[] = [];
     let malformed = 0;
     for (const entry of entries) {
@@ -84,9 +102,17 @@ export function createClickWorker({
       else malformed += 1;
     }
     // A malformed entry is acknowledged and dropped: retrying it would fail forever.
-    if (malformed > 0) logger.warn("Dropped malformed click events", { count: malformed });
+    if (malformed > 0) {
+      clicksDropped.inc({ reason: "malformed" }, malformed);
+      logger.warn("Dropped malformed click events", { count: malformed });
+    }
 
-    if (events.length > 0) await sink.store(events);
+    if (events.length > 0) {
+      await sink.store(events);
+      const bots = events.filter((event) => event.bot).length;
+      clicksStored.inc({ kind: "human" }, events.length - bots);
+      clicksStored.inc({ kind: "bot" }, bots);
+    }
     await source.ack(entries.map((entry) => entry.id));
     return entries.length;
   };
@@ -105,6 +131,7 @@ export function createClickWorker({
       try {
         if ((await processBatch(blockMs)) === 0) await pause(idleMs);
       } catch (error) {
+        clickBatchFailures.inc();
         logger.error("Click batch failed; will retry", { message: errorMessage(error) });
         await pause(errorBackoffMs);
       }

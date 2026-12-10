@@ -125,6 +125,27 @@ const envSchema = z.object({
     .transform((value) => value.toLowerCase())
     .optional(),
 
+  /**
+   * Least severe log level written. "http" includes one line per request;
+   * "info" drops those (useful at very high traffic).
+   */
+  LOG_LEVEL: z.enum(["error", "warn", "info", "http", "debug"]).default("http"),
+  /** Also write rotating log files under logs/. Off by default: containers log to stdout. */
+  LOG_FILES: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((value) => value === "true"),
+  /**
+   * Bearer token Prometheus must send to read /metrics. Unset: /metrics is
+   * open outside production and disabled in production.
+   */
+  METRICS_TOKEN: z.string().min(16, "Must be at least 16 characters").optional(),
+  /** Serve the OpenAPI document (/openapi.json) and Swagger UI (/docs). */
+  API_DOCS_ENABLED: z
+    .enum(["true", "false"])
+    .default("true")
+    .transform((value) => value === "true"),
+
   /** Google Safe Browsing API key. Unset = reputation checks and re-scans are skipped. */
   SAFE_BROWSING_API_KEY: z.string().min(10).optional(),
   /**

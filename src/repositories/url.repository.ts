@@ -74,7 +74,7 @@ function decodeCursor(cursor: string): Types.ObjectId {
 }
 
 /** Legacy documents have no status field and count as active. */
-const statusFilter = (status: LinkStatus) =>
+const statusFilter = (status: LinkStatus): QueryFilter<IUrl>["status"] =>
   status === "active" ? { $in: ["active", null] } : status;
 
 export class UrlRepository implements UrlStore, LinkStore {

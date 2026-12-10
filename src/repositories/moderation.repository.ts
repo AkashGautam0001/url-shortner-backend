@@ -34,7 +34,7 @@ export class ModerationRepository implements ModerationStore, DomainBlocklist {
     const key = toDomainKey(domain);
     // Anchored prefix regex on the reversed domain can use the domainKey index.
     const filter = {
-      status: { $ne: "blocked" },
+      status: { $ne: "blocked" as LinkStatus },
       $or: [{ domainKey: key }, { domainKey: { $regex: `^${escapeRegex(key)}\\.` } }],
     };
     const affected = await Url.find(filter).select({ _id: 0, shortUrl: 1 }).lean();

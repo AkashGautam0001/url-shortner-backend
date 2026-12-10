@@ -10,6 +10,7 @@ import {
   createRedisRateLimitStore,
   initRedis,
   pingRedis,
+  redisClient,
   redisVerdictCache,
 } from "./config/redis.js";
 import { createApp } from "./app.js";
@@ -24,6 +25,9 @@ import { RedisClickStream } from "./repositories/click-stream.repository.js";
 import { ClickRepository } from "./repositories/click.repository.js";
 import { createClickWorker } from "./jobs/click-worker.js";
 import { hostname } from "node:os";
+import { setClickBacklogProbe } from "./observability/metrics.js";
+import { shutdownTracing } from "./observability/tracing-handle.js";
+import { CLICK_STREAM_KEY } from "./repositories/click-stream.repository.js";
 import { CacheRepository } from "./repositories/cache.repository.js";
 import { RedisIdCounter } from "./repositories/counter.repository.js";
 import { ShortCodeCodec } from "./shortcode/code-permutation.js";
@@ -51,6 +55,8 @@ import {
 const resources: Closeable[] = [
   { name: "MongoDB", close: disconnectDB },
   { name: "Redis", close: closeRedis },
+  // Last, so spans from the shutdown itself are exported too.
+  { name: "Tracing", close: shutdownTracing },
 ];
 
 let lifecycle: GracefulShutdown | undefined;
@@ -93,6 +99,7 @@ async function main(): Promise<void> {
     consumer: `${hostname()}-${process.pid}`,
     reader,
   });
+  setClickBacklogProbe(() => redisClient.xLen(CLICK_STREAM_KEY));
   const clicks = new ClickTracker(clickStream, urlRepository, serverConfig.IP_HASH_SECRET);
   const analytics = new AnalyticsService(urlRepository, clickRepository);
   if (reader) {
@@ -158,6 +165,12 @@ async function main(): Promise<void> {
       },
       rateLimitStore: createRedisRateLimitStore,
     },
+    // Metrics expose traffic and internals: in production only with a token.
+    metrics: {
+      enabled: serverConfig.NODE_ENV !== "production" || serverConfig.METRICS_TOKEN !== undefined,
+      token: serverConfig.METRICS_TOKEN,
+    },
+    apiDocs: serverConfig.API_DOCS_ENABLED ? { baseUrl: serverConfig.BASE_URL } : undefined,
   });
 
   const server: Server = app.listen(serverConfig.PORT);

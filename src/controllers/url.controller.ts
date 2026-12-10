@@ -2,8 +2,14 @@ import type { NextFunction, Request, Response } from "express";
 import { publicProcedure } from "../routers/trpc/context.js";
 import type { UrlService } from "../services/url.service.js";
 import type { ClickTracker } from "../services/analytics.service.js";
+import { redirects } from "../observability/metrics.js";
 import type { ModerationService } from "../services/moderation.service.js";
-import { ForbiddenError, NotFoundError, UnauthorizedError } from "../utils/errors/app.error.js";
+import {
+  AppError,
+  ForbiddenError,
+  NotFoundError,
+  UnauthorizedError,
+} from "../utils/errors/app.error.js";
 import logger from "../config/logger.config.js";
 import { INTERSTITIAL_CSP, renderInterstitial } from "../views/interstitial.js";
 import {
@@ -102,12 +108,21 @@ export const createRedirectHandler =
       throw new NotFoundError("Short URL not found");
     }
 
-    // Throws NotFoundError (404) or LinkBlockedError (410).
-    const link = await urlService.getOriginalUrl(shortUrl);
+    // Throws NotFoundError (404) or LinkBlockedError / LinkDisabledError / LinkExpiredError (410).
+    let link;
+    try {
+      link = await urlService.getOriginalUrl(shortUrl);
+    } catch (error) {
+      if (error instanceof AppError && error.statusCode === 404)
+        redirects.inc({ outcome: "not_found" });
+      if (error instanceof AppError && error.statusCode === 410) redirects.inc({ outcome: "gone" });
+      throw error;
+    }
 
     res.set("Cache-Control", "private, no-store");
 
     if (link.status === "flagged" && req.query.confirm !== "1") {
+      redirects.inc({ outcome: "warning_page" });
       res
         .status(200)
         .set("Content-Security-Policy", INTERSTITIAL_CSP)
@@ -142,5 +157,6 @@ export const createRedirectHandler =
         });
     }
 
+    redirects.inc({ outcome: "redirect" });
     res.redirect(302, link.originalUrl);
   };
